@@ -8,12 +8,19 @@ use tanpopo_bm25::query::{
     SearchRequest, evaluate_filter_doc_ids, execute_search_arc, extract_search_text,
     filter_and_truncate_source,
 };
-use tanpopo_vector::{Embedder, MmapVectorStore, doc_representative_text};
+use tanpopo_vector::{Embedder, MmapVectorStore, VectorError, doc_representative_text};
 
 use crate::fusion::{
     FusedCandidate, FusionStrategy, RankedCandidate, linear_combination_fusion,
     reciprocal_rank_fusion,
 };
+
+fn map_vec_err(err: VectorError) -> AppError {
+    match err {
+        VectorError::DimensionMismatch { .. } => AppError::BadRequest(err.to_string()),
+        other => AppError::Internal(other.to_string()),
+    }
+}
 
 /// Coordinates `tanpopo-bm25` (Sudachi + Tantivy) and per-index `MmapVectorStore` instances.
 pub struct HybridManager {
@@ -23,15 +30,18 @@ pub struct HybridManager {
 }
 
 impl HybridManager {
-    pub fn new(bm25: Arc<IndexManager>, embedder: Option<Arc<dyn Embedder>>) -> Result<Self, AppError> {
+    pub fn new(
+        bm25: Arc<IndexManager>,
+        embedder: Option<Arc<dyn Embedder>>,
+    ) -> Result<Self, AppError> {
         let mgr = Self {
             bm25,
             embedder,
             vector_stores: RwLock::new(BTreeMap::new()),
         };
-        // Pre-open existing vector stores for all existing indices
+        // Pre-open existing vector stores for indices that already have vector files on disk
         for idx in mgr.bm25.resolve_indices(None)? {
-            let _ = mgr.get_or_open_vector_store(&idx.name)?;
+            let _ = mgr.get_existing_vector_store(&idx.name)?;
         }
         Ok(mgr)
     }
@@ -44,20 +54,57 @@ impl HybridManager {
         self.embedder.is_some()
     }
 
-    pub fn get_or_open_vector_store(&self, index_name: &str) -> Result<Arc<MmapVectorStore>, AppError> {
-        if let Ok(guard) = self.vector_stores.read() {
-            if let Some(store) = guard.get(index_name) {
-                return Ok(store.clone());
-            }
+    /// Opens or creates the `MmapVectorStore` for `index_name`.
+    pub fn get_or_open_vector_store(
+        &self,
+        index_name: &str,
+    ) -> Result<Arc<MmapVectorStore>, AppError> {
+        if let Some(store) = self
+            .vector_stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index_name)
+            .cloned()
+        {
+            return Ok(store);
         }
         let dir_path = self.bm25.data_dir().join(index_name);
-        let store = Arc::new(
-            MmapVectorStore::open(&dir_path).map_err(|e| AppError::Internal(e.to_string()))?,
-        );
-        if let Ok(mut guard) = self.vector_stores.write() {
-            guard.insert(index_name.to_string(), store.clone());
-        }
+        let store = Arc::new(MmapVectorStore::open(&dir_path).map_err(map_vec_err)?);
+        self.vector_stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(index_name.to_string(), store.clone());
         Ok(store)
+    }
+
+    /// Returns the `MmapVectorStore` if already open or if `vectors.meta` exists on disk,
+    /// without creating empty vector files for pure BM25 indices.
+    pub fn get_existing_vector_store(
+        &self,
+        index_name: &str,
+    ) -> Result<Option<Arc<MmapVectorStore>>, AppError> {
+        if let Some(store) = self
+            .vector_stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index_name)
+            .cloned()
+        {
+            return Ok(Some(store));
+        }
+        let dir_path = self.bm25.data_dir().join(index_name);
+        if !dir_path.join("vectors.meta").exists() {
+            return Ok(None);
+        }
+        self.get_or_open_vector_store(index_name).map(Some)
+    }
+
+    pub fn vector_stats(&self, index_name: &str) -> (usize, usize) {
+        self.get_existing_vector_store(index_name)
+            .ok()
+            .flatten()
+            .map(|s| (s.active_doc_count(), s.dim()))
+            .unwrap_or((0, 0))
     }
 
     pub fn create_index(
@@ -66,24 +113,25 @@ impl HybridManager {
         req: CreateIndexRequest,
     ) -> Result<Arc<ManagedIndex>, AppError> {
         let managed = self.bm25.create_index(name, req)?;
-        let _ = self.get_or_open_vector_store(name)?;
+        if self.has_embedder() {
+            let _ = self.get_or_open_vector_store(name)?;
+        }
         Ok(managed)
     }
 
     pub fn delete_index(&self, name: &str) -> Result<(), AppError> {
-        if let Ok(mut guard) = self.vector_stores.write() {
-            guard.remove(name);
-        }
+        self.vector_stores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
         self.bm25.delete_index(name)
     }
 
     pub fn refresh_index(&self, name: &str) -> Result<(), AppError> {
         let managed = self.bm25.get_index(name)?;
         managed.refresh()?;
-        if let Ok(store) = self.get_or_open_vector_store(name) {
-            store
-                .compact_if_needed()
-                .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(store) = self.get_existing_vector_store(name)? {
+            store.compact_if_needed().map_err(map_vec_err)?;
         }
         Ok(())
     }
@@ -106,9 +154,7 @@ impl HybridManager {
                 .await?;
             if !upserts.is_empty() {
                 let store = self.get_or_open_vector_store(index_name)?;
-                store
-                    .upsert_batch(&upserts)
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                store.upsert_batch(&upserts).map_err(map_vec_err)?;
             }
         }
 
@@ -123,7 +169,7 @@ impl HybridManager {
     ) -> Result<bool, AppError> {
         let managed = self.bm25.get_index(index_name)?;
         let existed = managed.delete_document(id, refresh)?;
-        if let Ok(store) = self.get_or_open_vector_store(index_name) {
+        if let Ok(Some(store)) = self.get_existing_vector_store(index_name) {
             let _ = store.delete_doc(id);
             if refresh {
                 let _ = store.compact_if_needed();
@@ -225,7 +271,7 @@ impl HybridManager {
                         idx
                     };
                     let _ = managed.delete_document(&doc_id, false)?;
-                    if let Ok(store) = self.get_or_open_vector_store(target_index) {
+                    if let Ok(Some(store)) = self.get_existing_vector_store(target_index) {
                         let _ = store.delete_doc(&doc_id);
                     }
                     items.push(json!({
@@ -250,9 +296,7 @@ impl HybridManager {
                 let batch_upserts = self.embed_docs(embedder.as_ref(), docs).await?;
                 if !batch_upserts.is_empty() {
                     let store = self.get_or_open_vector_store(&index_name)?;
-                    store
-                        .upsert_batch(&batch_upserts)
-                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                    store.upsert_batch(&batch_upserts).map_err(map_vec_err)?;
                 }
             }
         }
@@ -288,7 +332,7 @@ impl HybridManager {
         let vectors = embedder
             .embed_documents(&texts)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(map_vec_err)?;
         Ok(ids.into_iter().zip(vectors).collect())
     }
 
@@ -325,16 +369,12 @@ impl HybridManager {
         let has_custom_sort = bm25_req
             .sort
             .as_ref()
-            .is_some_and(|s| !s.is_null() && s.as_array().map_or(true, |a| !a.is_empty()));
+            .is_some_and(|s| !s.is_null() && s.as_array().is_none_or(|a| !a.is_empty()));
 
         let search_text = extract_search_text(bm25_req.query.as_ref(), q_param);
 
         // Check if any target index actually has vectors
-        let has_any_vectors = indices.iter().any(|idx| {
-            self.get_or_open_vector_store(&idx.name)
-                .map(|s| s.active_doc_count() > 0)
-                .unwrap_or(false)
-        });
+        let has_any_vectors = indices.iter().any(|idx| self.vector_stats(&idx.name).0 > 0);
 
         // Fast path: Pure BM25 when embedder is absent, strategy is Bm25, size == 0, custom sort, or no vectors/query text
         let Some(ref embedder) = self.embedder else {
@@ -356,7 +396,7 @@ impl HybridManager {
         let query_vec = embedder
             .embed_query(&query_text)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(map_vec_err)?;
 
         let mut candidate_bm25_req = bm25_req.clone();
         candidate_bm25_req.from = Some(0);
@@ -372,14 +412,16 @@ impl HybridManager {
         // 2. Run Vector search across resolved indices (with Tantivy filter pushdown if present)
         let mut vector_candidates = Vec::new();
         for idx in &indices {
-            let store = self.get_or_open_vector_store(&idx.name)?;
+            let Some(store) = self.get_existing_vector_store(&idx.name)? else {
+                continue;
+            };
             if store.active_doc_count() == 0 {
                 continue;
             }
             let filter_ids = evaluate_filter_doc_ids(idx, bm25_req.query.as_ref())?;
             let v_hits = store
                 .search(&query_vec, window_size, filter_ids.as_ref())
-                .map_err(|e| AppError::Internal(e.to_string()))?;
+                .map_err(map_vec_err)?;
             for vh in v_hits {
                 vector_candidates.push(RankedCandidate {
                     index_name: idx.name.clone(),

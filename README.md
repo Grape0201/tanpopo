@@ -5,8 +5,8 @@ Tantivy の名前がフランス語の「タンポポ」に由来するように
 
 ## ワークスペース構成
 
-- **`crates/tanpopo`**: `tanpopo-bm25` と `tanpopo-vector` を Reciprocal Rank Fusion (RRF) および線形結合（Linear Combination）で統合するハイブリッド検索サーバ & MCP サーバ。
-- **`crates/tanpopo-bm25`**: 単体動作可能な日本語 BM25 全文検索エンジン（Sudachi.rs + Tantivy）。`cargo run --release -p tanpopo-bm25` で独立して起動できます。
+- **`crates/tanpopo`**: `tanpopo-bm25` と `tanpopo-vector` を Reciprocal Rank Fusion (RRF) および線形結合（Linear Combination）で統合する検索サーバ & MCP サーバ（`TANPOPO_EMBED_URL` 未設定時は純粋な BM25 モードで動作）。
+- **`crates/tanpopo-bm25`**: Sudachi.rs と Tantivy を組み合わせた軽量な日本語 BM25 全文検索コアライブラリ。
 - **`crates/tanpopo-vector`**: 並列 SIMD 内積計算を備えた軽量な `mmap` SQ8（`i8`）ベクトルストア（1ドキュメント = 1ベクトル、`title` + `summary`、または `content`/`body` の先頭 `TANPOPO_DOC_EMBED_CHARS` 文字（デフォルト 4000）を埋め込み）と、OpenAI 互換の `/v1/embeddings` クライアント（`ruri` / `gemma` ネイティブプレフィックス対応）。旧チャンクベース版のベクトルストアは削除して再インデックスする必要があります。
 
 ## 主な特徴
@@ -61,7 +61,7 @@ TANPOPO_EMBED_MODEL="cl-nagoya/ruri-v3-310m" \
 cargo run --release -p tanpopo
 ```
 
-> **補足**: 純粋な BM25 モードで動かす場合は `TANPOPO_EMBED_URL` を省略するか、`cargo run --release -p tanpopo-bm25` を実行してください。後方互換性のため、`TANPOPO_DICT_PATH="./resources/system.dic"` によるシステム辞書ファイルの明示指定も引き続き利用できます。
+> **補足**: 純粋な BM25 モードで動かす場合は `TANPOPO_EMBED_URL` を省略して `cargo run --release -p tanpopo` を実行してください。後方互換性のため、`TANPOPO_DICT_PATH="./resources/system.dic"` によるシステム辞書ファイルの明示指定も引き続き利用できます。
 
 ### 3. API 使用例
 

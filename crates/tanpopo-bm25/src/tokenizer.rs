@@ -10,7 +10,9 @@ use sudachi::dic::build::DictBuilder;
 use sudachi::dic::dictionary::JapaneseDictionary;
 use sudachi::dic::storage::{Storage, SudachiDicData};
 use sudachi::prelude::MorphemeList;
-use tantivy::tokenizer::{ MAX_TOKEN_LEN, RawTokenizer, Token, TokenStream, Tokenizer, TokenizerManager };
+use tantivy::tokenizer::{
+    MAX_TOKEN_LEN, RawTokenizer, Token, TokenStream, Tokenizer, TokenizerManager,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
@@ -88,14 +90,35 @@ impl SudachiTokenizerConfig {
         }
     }
 
+    pub fn from_preset(name: &str) -> Option<Self> {
+        match name {
+            "sudachi" | "sudachi_c" | "default" => Some(Self::with_mode(SplitMode::C)),
+            "sudachi_a" => Some(Self::with_mode(SplitMode::A)),
+            "sudachi_b" => Some(Self::with_mode(SplitMode::B)),
+            "sudachi_search" => Some(Self {
+                mode: SplitMode::A,
+                form: TokenForm::Normalized,
+                stop_tags: vec![
+                    "補助記号".to_string(),
+                    "空白".to_string(),
+                    "助詞".to_string(),
+                    "助動詞".to_string(),
+                ],
+                stop_words: HashSet::new(),
+                lowercase: true,
+            }),
+            _ => None,
+        }
+    }
+
     fn should_filter_pos(&self, pos: &[String]) -> bool {
         if self.stop_tags.is_empty() {
             return false;
         }
         let joined = pos.join(",");
-        self.stop_tags.iter().any(|tag| {
-            pos.first().is_some_and(|first| first == tag) || joined.starts_with(tag)
-        })
+        self.stop_tags
+            .iter()
+            .any(|tag| pos.first().is_some_and(|first| first == tag) || joined.starts_with(tag))
     }
 }
 
@@ -128,54 +151,72 @@ impl SudachiTokenizer {
         }
     }
 
-    pub fn analyze(&self, text: &str) -> Vec<AnalyzeToken> {
-        let mut stateful = StatefulTokenizer::new(self.dict.as_ref(), self.config.mode.into());
+    fn run_sudachi<'a>(
+        dict: &'a JapaneseDictionary,
+        mode: SplitMode,
+        text: &str,
+    ) -> Option<MorphemeList<&'a JapaneseDictionary>> {
+        let mut stateful = StatefulTokenizer::new(dict, mode.into());
         stateful.reset().push_str(text);
-        if stateful.do_tokenize().is_err() {
-            return Vec::new();
-        }
-        let mut morphemes = MorphemeList::empty(self.dict.as_ref());
-        if morphemes.collect_results(&mut stateful).is_err() {
-            return Vec::new();
-        }
+        stateful.do_tokenize().ok()?;
+        let mut morphemes = MorphemeList::empty(dict);
+        morphemes.collect_results(&mut stateful).ok()?;
+        Some(morphemes)
+    }
 
+    fn filter_token_text(
+        config: &SudachiTokenizerConfig,
+        pos: &[String],
+        surface: &str,
+        normalized: &str,
+        dictionary: &str,
+    ) -> Option<String> {
+        if config.should_filter_pos(pos) {
+            return None;
+        }
+        let raw_text = match config.form {
+            TokenForm::Normalized => normalized,
+            TokenForm::Dictionary => dictionary,
+            TokenForm::Surface => surface,
+        };
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() || trimmed.len() >= MAX_TOKEN_LEN {
+            return None;
+        }
+        let token_str = if config.lowercase {
+            trimmed.to_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        (!config.stop_words.contains(&token_str)).then_some(token_str)
+    }
+
+    pub fn analyze(&self, text: &str) -> Vec<AnalyzeToken> {
+        let Some(morphemes) = Self::run_sudachi(&self.dict, self.config.mode, text) else {
+            return Vec::new();
+        };
         let mut out = Vec::with_capacity(morphemes.len());
-        let mut pos_idx = 0;
-
         for m in morphemes.iter() {
             let pos = m.part_of_speech();
-            if self.config.should_filter_pos(pos) {
-                continue;
-            }
             let surface = m.surface();
-            let raw_text = match self.config.form {
-                TokenForm::Normalized => m.normalized_form(),
-                TokenForm::Dictionary => m.dictionary_form(),
-                TokenForm::Surface => surface.as_ref(),
-            };
-            let trimmed = raw_text.trim();
-            if trimmed.is_empty() || trimmed.len() >= MAX_TOKEN_LEN {
+            let norm = m.normalized_form();
+            let dict_form = m.dictionary_form();
+            let Some(token_str) =
+                Self::filter_token_text(&self.config, pos, surface.as_ref(), norm, dict_form)
+            else {
                 continue;
-            }
-            let token_str = if self.config.lowercase {
-                trimmed.to_lowercase()
-            } else {
-                trimmed.to_string()
             };
-            if self.config.stop_words.contains(&token_str) {
-                continue;
-            }
+            let position = out.len();
             out.push(AnalyzeToken {
                 token: token_str,
                 start_offset: m.begin(),
                 end_offset: m.end(),
                 pos: pos.first().cloned().unwrap_or_default(),
-                position: pos_idx,
+                position,
                 reading: m.reading_form().to_string(),
-                normalized_form: m.normalized_form().to_string(),
-                dictionary_form: m.dictionary_form().to_string(),
+                normalized_form: norm.to_string(),
+                dictionary_form: dict_form.to_string(),
             });
-            pos_idx += 1;
         }
         out
     }
@@ -192,44 +233,26 @@ impl Tokenizer for SudachiTokenizer {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         self.tokens.clear();
 
-        let mut stateful = StatefulTokenizer::new(self.dict.as_ref(), self.config.mode.into());
-        stateful.reset().push_str(text);
-        if stateful.do_tokenize().is_ok() {
-            let mut morphemes = MorphemeList::empty(self.dict.as_ref());
-            if morphemes.collect_results(&mut stateful).is_ok() {
-                let mut position = 0;
-                for m in morphemes.iter() {
-                    let pos = m.part_of_speech();
-                    if self.config.should_filter_pos(pos) {
-                        continue;
-                    }
-                    let surface = m.surface();
-                    let raw_text = match self.config.form {
-                        TokenForm::Normalized => m.normalized_form(),
-                        TokenForm::Dictionary => m.dictionary_form(),
-                        TokenForm::Surface => surface.as_ref(),
-                    };
-                    let trimmed = raw_text.trim();
-                    if trimmed.is_empty() || trimmed.len() >= MAX_TOKEN_LEN {
-                        continue;
-                    }
-                    let token_text = if self.config.lowercase {
-                        trimmed.to_lowercase()
-                    } else {
-                        trimmed.to_string()
-                    };
-                    if self.config.stop_words.contains(&token_text) {
-                        continue;
-                    }
-                    self.tokens.push(Token {
-                        offset_from: m.begin(),
-                        offset_to: m.end(),
-                        position,
-                        text: token_text,
-                        position_length: 1,
-                    });
-                    position += 1;
-                }
+        if let Some(morphemes) = Self::run_sudachi(&self.dict, self.config.mode, text) {
+            for m in morphemes.iter() {
+                let surface = m.surface();
+                let Some(token_text) = Self::filter_token_text(
+                    &self.config,
+                    m.part_of_speech(),
+                    surface.as_ref(),
+                    m.normalized_form(),
+                    m.dictionary_form(),
+                ) else {
+                    continue;
+                };
+                let position = self.tokens.len();
+                self.tokens.push(Token {
+                    offset_from: m.begin(),
+                    offset_to: m.end(),
+                    position,
+                    text: token_text,
+                    position_length: 1,
+                });
             }
         }
 
@@ -260,44 +283,18 @@ impl TokenStream for SudachiTokenStream<'_> {
 }
 
 /// Register built-in Japanese and keyword tokenizers on a Tantivy `TokenizerManager`.
-pub fn register_default_tokenizers(
-    manager: &TokenizerManager,
-    dict: &Arc<JapaneseDictionary>,
-) {
-    manager.register(
+pub fn register_default_tokenizers(manager: &TokenizerManager, dict: &Arc<JapaneseDictionary>) {
+    for name in [
         "sudachi",
-        SudachiTokenizer::new(dict.clone(), SudachiTokenizerConfig::with_mode(SplitMode::C)),
-    );
-    manager.register(
         "sudachi_a",
-        SudachiTokenizer::new(dict.clone(), SudachiTokenizerConfig::with_mode(SplitMode::A)),
-    );
-    manager.register(
         "sudachi_b",
-        SudachiTokenizer::new(dict.clone(), SudachiTokenizerConfig::with_mode(SplitMode::B)),
-    );
-    manager.register(
         "sudachi_c",
-        SudachiTokenizer::new(dict.clone(), SudachiTokenizerConfig::with_mode(SplitMode::C)),
-    );
-    manager.register(
         "sudachi_search",
-        SudachiTokenizer::new(
-            dict.clone(),
-            SudachiTokenizerConfig {
-                mode: SplitMode::A,
-                form: TokenForm::Normalized,
-                stop_tags: vec![
-                    "補助記号".to_string(),
-                    "空白".to_string(),
-                    "助詞".to_string(),
-                    "助動詞".to_string(),
-                ],
-                stop_words: HashSet::new(),
-                lowercase: true,
-            },
-        ),
-    );
+    ] {
+        if let Some(cfg) = SudachiTokenizerConfig::from_preset(name) {
+            manager.register(name, SudachiTokenizer::new(dict.clone(), cfg));
+        }
+    }
     manager.register("keyword", RawTokenizer::default());
 }
 
@@ -326,13 +323,16 @@ pub fn discover_dictionaries(dir: &Path) -> Result<DiscoveredDictionaries, Strin
     let mut other_dics: Vec<PathBuf> = Vec::new();
 
     for entry in entries {
-        let entry = entry.map_err(|e| format!("failed to read directory entry in {}: {e}", dir.display()))?;
+        let entry = entry
+            .map_err(|e| format!("failed to read directory entry in {}: {e}", dir.display()))?;
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
 
-        let is_dic = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dic"));
+        let is_dic = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dic"));
         if !is_dic {
             continue;
         }
@@ -490,7 +490,7 @@ pub fn load_dictionary_with_fingerprint(
 
     if let Some(ref dir) = target_dir {
         if dir.is_dir() {
-            let discovered = discover_dictionaries(&dir)?;
+            let discovered = discover_dictionaries(dir)?;
             if resolved_system.is_none() {
                 resolved_system = discovered.system_dict;
             }
@@ -506,8 +506,12 @@ pub fn load_dictionary_with_fingerprint(
 
     // 3. If system dictionary is resolved, build Sudachi config and load via mmap
     if let Some(sys_path) = resolved_system {
-        let abs_sys = std::fs::canonicalize(&sys_path)
-            .map_err(|e| format!("failed to canonicalize system dict {}: {e}", sys_path.display()))?;
+        let abs_sys = std::fs::canonicalize(&sys_path).map_err(|e| {
+            format!(
+                "failed to canonicalize system dict {}: {e}",
+                sys_path.display()
+            )
+        })?;
 
         let mut user_paths_canonical = Vec::new();
         for u in resolved_users {

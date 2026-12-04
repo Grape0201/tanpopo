@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -7,18 +7,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sudachi::dic::dictionary::JapaneseDictionary;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::MmapDirectory;
 use tantivy::query::TermQuery;
 use tantivy::schema::{
-    DateOptions, DateTimePrecision, FAST, Field, IndexRecordOption, NumericOptions,
-    STORED, STRING, Schema, TantivyDocument, Term, TextFieldIndexing, TextOptions, Value as TValue,
+    DateOptions, DateTimePrecision, FAST, Field, IndexRecordOption, NumericOptions, STORED, STRING,
+    Schema, TantivyDocument, Term, TextFieldIndexing, TextOptions, Value as TValue,
 };
 use tantivy::{DateTime, Index, IndexReader, IndexWriter, ReloadPolicy};
 use thiserror::Error;
 
 use crate::tokenizer::{
-    SudachiTokenizer, SudachiTokenizerConfig, register_default_tokenizers,
+    AnalyzeToken, SplitMode, SudachiTokenizer, SudachiTokenizerConfig, TokenForm,
+    register_default_tokenizers,
 };
 
 pub const FIELD_ID: &str = "_id";
@@ -135,6 +136,23 @@ pub struct CreateIndexRequest {
     pub mappings: MappingsConfig,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct AnalyzeRequest {
+    pub text: Value,
+    #[serde(default)]
+    pub analyzer: Option<String>,
+    #[serde(default)]
+    pub mode: Option<SplitMode>,
+    #[serde(default)]
+    pub form: Option<TokenForm>,
+    #[serde(default)]
+    pub stop_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub stop_words: Option<HashSet<String>>,
+    #[serde(default)]
+    pub lowercase: Option<bool>,
+}
+
 pub struct ManagedIndex {
     pub name: String,
     pub dir_path: PathBuf,
@@ -164,10 +182,7 @@ impl ManagedIndex {
     }
 
     pub fn refresh(&self) -> Result<(), AppError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer
             .commit()
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -180,6 +195,17 @@ impl ManagedIndex {
 
     pub fn doc_count(&self) -> u64 {
         self.reader.searcher().num_docs()
+    }
+
+    /// Checks if `_id` exists in the committed index using `Count` without reading or parsing `_source`.
+    pub fn doc_exists(&self, id: &str) -> Result<bool, AppError> {
+        let searcher = self.reader.searcher();
+        let term = Term::from_field_text(self.id_field(), id);
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        let count = searcher
+            .search(&query, &Count)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(count > 0)
     }
 
     pub fn index_document(
@@ -201,14 +227,11 @@ impl ManagedIndex {
             })
             .unwrap_or_else(generate_doc_id);
 
-        let existed = self.get_document(&doc_id)?.is_some();
+        let existed = self.doc_exists(&doc_id)?;
         let tantivy_doc = self.build_tantivy_doc(&doc_id, &doc_json)?;
 
         let id_term = Term::from_field_text(self.id_field(), &doc_id);
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(id_term);
         writer
             .add_document(tantivy_doc)
@@ -248,12 +271,9 @@ impl ManagedIndex {
     }
 
     pub fn delete_document(&self, id: &str, refresh: bool) -> Result<bool, AppError> {
-        let existed = self.get_document(id)?.is_some();
+        let existed = self.doc_exists(id)?;
         let id_term = Term::from_field_text(self.id_field(), id);
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(id_term);
         if refresh {
             writer
@@ -267,7 +287,11 @@ impl ManagedIndex {
         Ok(existed)
     }
 
-    pub fn build_tantivy_doc(&self, doc_id: &str, doc_json: &Value) -> Result<TantivyDocument, AppError> {
+    pub fn build_tantivy_doc(
+        &self,
+        doc_id: &str,
+        doc_json: &Value,
+    ) -> Result<TantivyDocument, AppError> {
         let obj = doc_json
             .as_object()
             .ok_or_else(|| AppError::BadRequest("document must be a JSON object".into()))?;
@@ -338,28 +362,34 @@ fn add_mapped_value(
             if let Some(s) = value.as_str() {
                 doc.add_text(field, s);
             } else {
-                doc.add_text(field, &value.to_string());
+                doc.add_text(field, value.to_string());
             }
         }
         FieldKind::Long => {
             let n = value
                 .as_i64()
                 .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
-                .ok_or_else(|| AppError::BadRequest(format!("expected integer for field, got {value}")))?;
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("expected integer for field, got {value}"))
+                })?;
             doc.add_i64(field, n);
         }
         FieldKind::Double => {
             let n = value
                 .as_f64()
                 .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
-                .ok_or_else(|| AppError::BadRequest(format!("expected float for field, got {value}")))?;
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("expected float for field, got {value}"))
+                })?;
             doc.add_f64(field, n);
         }
         FieldKind::Boolean => {
             let b = value
                 .as_bool()
                 .or_else(|| value.as_str().and_then(|s| s.parse::<bool>().ok()))
-                .ok_or_else(|| AppError::BadRequest(format!("expected boolean for field, got {value}")))?;
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("expected boolean for field, got {value}"))
+                })?;
             doc.add_bool(field, b);
         }
         FieldKind::Date => {
@@ -406,7 +436,10 @@ fn parse_iso8601_to_millis(s: &str) -> Result<i64, String> {
         return Ok(days * 86_400_000);
     }
     let rest = &s[10..];
-    let rest = rest.strip_prefix('T').or_else(|| rest.strip_prefix(' ')).ok_or("T")?;
+    let rest = rest
+        .strip_prefix('T')
+        .or_else(|| rest.strip_prefix(' '))
+        .ok_or("T")?;
     if rest.len() < 8 {
         return Err("time".into());
     }
@@ -657,10 +690,7 @@ impl IndexManager {
     fn load_existing_indices(&self) -> Result<(), AppError> {
         let entries =
             std::fs::read_dir(&self.data_dir).map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut map = self
-            .indices
-            .write()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut map = self.indices.write().unwrap_or_else(|e| e.into_inner());
 
         for entry in entries.flatten() {
             let path = entry.path();
@@ -698,7 +728,8 @@ impl IndexManager {
                             current_fp,
                             docs
                         );
-                        managed = self.rebuild_index_dir(&name, &path, meta, managed, current_fp)?;
+                        managed =
+                            self.rebuild_index_dir(&name, &path, meta, managed, current_fp)?;
                     } else {
                         tracing::warn!(
                             "Sudachi dictionary mismatch for index [{}] (TANPOPO_AUTO_REBUILD=0; skipping rebuild)",
@@ -733,10 +764,7 @@ impl IndexManager {
         let rebuild_res: Result<(), AppError> = (|| {
             let new_managed = self.open_or_init_index(name, &staging_dir, meta.clone())?;
             {
-                let mut writer = new_managed
-                    .writer
-                    .lock()
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let mut writer = new_managed.writer.lock().unwrap_or_else(|e| e.into_inner());
                 for (doc_id, doc_json) in docs {
                     let tantivy_doc = new_managed.build_tantivy_doc(&doc_id, &doc_json)?;
                     writer
@@ -755,7 +783,7 @@ impl IndexManager {
             } = new_managed;
             writer
                 .into_inner()
-                .map_err(|e| AppError::Internal(e.to_string()))?
+                .unwrap_or_else(|e| e.into_inner())
                 .wait_merging_threads()
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             drop(reader);
@@ -788,7 +816,9 @@ impl IndexManager {
         {
             let file_name = entry.file_name();
             let fname = file_name.to_string_lossy();
-            if fname == META_FILENAME || fname == DICT_META_FILENAME || fname.starts_with("vectors.")
+            if fname == META_FILENAME
+                || fname == DICT_META_FILENAME
+                || fname.starts_with("vectors.")
             {
                 continue;
             }
@@ -877,10 +907,7 @@ impl IndexManager {
         req: CreateIndexRequest,
     ) -> Result<Arc<ManagedIndex>, AppError> {
         validate_index_name(name)?;
-        let mut map = self
-            .indices
-            .write()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut map = self.indices.write().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(name) {
             return Err(AppError::IndexAlreadyExists(name.to_string()));
         }
@@ -894,10 +921,7 @@ impl IndexManager {
     }
 
     pub fn get_index(&self, name: &str) -> Result<Arc<ManagedIndex>, AppError> {
-        let map = self
-            .indices
-            .read()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let map = self.indices.read().unwrap_or_else(|e| e.into_inner());
         map.get(name)
             .cloned()
             .ok_or_else(|| AppError::IndexNotFound(name.to_string()))
@@ -920,10 +944,7 @@ impl IndexManager {
     }
 
     pub fn delete_index(&self, name: &str) -> Result<(), AppError> {
-        let mut map = self
-            .indices
-            .write()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut map = self.indices.write().unwrap_or_else(|e| e.into_inner());
         let removed = map
             .remove(name)
             .ok_or_else(|| AppError::IndexNotFound(name.to_string()))?;
@@ -936,10 +957,7 @@ impl IndexManager {
     }
 
     pub fn list_indices(&self) -> Result<Vec<Value>, AppError> {
-        let map = self
-            .indices
-            .read()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let map = self.indices.read().unwrap_or_else(|e| e.into_inner());
         let mut list = Vec::with_capacity(map.len());
         for (name, idx) in map.iter() {
             list.push(json!({
@@ -956,10 +974,7 @@ impl IndexManager {
         &self,
         pattern: Option<&str>,
     ) -> Result<Vec<Arc<ManagedIndex>>, AppError> {
-        let map = self
-            .indices
-            .read()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let map = self.indices.read().unwrap_or_else(|e| e.into_inner());
         let pat = pattern.map(str::trim).unwrap_or("");
         if pat.is_empty() || pat == "_all" || pat == "*" {
             return Ok(map.values().cloned().collect());
@@ -981,6 +996,63 @@ impl IndexManager {
             }
         }
         Ok(matched.into_values().collect())
+    }
+
+    pub fn analyze(
+        &self,
+        managed: Option<&ManagedIndex>,
+        req: AnalyzeRequest,
+    ) -> Result<Vec<AnalyzeToken>, AppError> {
+        let mut cfg = if let Some(analyzer_name) = req.analyzer.as_deref() {
+            if let Some(custom) =
+                managed.and_then(|idx| idx.meta.settings.analysis.analyzer.get(analyzer_name))
+            {
+                custom.clone()
+            } else {
+                SudachiTokenizerConfig::from_preset(analyzer_name).ok_or_else(|| {
+                    AppError::BadRequest(format!("unknown analyzer [{analyzer_name}]"))
+                })?
+            }
+        } else {
+            SudachiTokenizerConfig::default()
+        };
+
+        if let Some(m) = req.mode {
+            cfg.mode = m;
+        }
+        if let Some(f) = req.form {
+            cfg.form = f;
+        }
+        if let Some(tags) = req.stop_tags {
+            cfg.stop_tags = tags;
+        }
+        if let Some(words) = req.stop_words {
+            cfg.stop_words = words;
+        }
+        if let Some(lc) = req.lowercase {
+            cfg.lowercase = lc;
+        }
+
+        let tok = SudachiTokenizer::new(self.dict.clone(), cfg);
+        let mut all_tokens = Vec::new();
+        match &req.text {
+            Value::String(s) => {
+                all_tokens.extend(tok.analyze(s));
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        all_tokens.extend(tok.analyze(s));
+                    }
+                }
+            }
+            _ => {
+                return Err(AppError::BadRequest(
+                    "'text' must be a string or array of strings".into(),
+                ));
+            }
+        }
+        Ok(all_tokens)
     }
 }
 

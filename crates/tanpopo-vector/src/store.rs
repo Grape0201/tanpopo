@@ -92,12 +92,15 @@ impl MmapVectorStore {
     }
 
     pub fn dim(&self) -> usize {
-        self.inner.read().map(|g| g.dim).unwrap_or(0)
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).dim
     }
 
     /// Number of documents that currently have a live vector.
     pub fn active_doc_count(&self) -> usize {
-        self.inner.read().map(|g| g.active_slots).unwrap_or(0)
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_slots
     }
 
     /// Upsert the vector for a single document, tombstoning any previous vector for `doc_id`.
@@ -110,28 +113,19 @@ impl MmapVectorStore {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| VectorError::Corrupted("poisoned lock".into()))?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.append_batch(batch)
     }
 
     /// Tombstone the vector belonging to `doc_id`.
     pub fn delete_doc(&self, doc_id: &str) -> Result<bool> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| VectorError::Corrupted("poisoned lock".into()))?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.mark_doc_deleted(doc_id)
     }
 
     /// Compact `vectors.sq8` and `vectors.meta` if deleted slots exceed 30% (and at least 256 slots).
     pub fn compact_if_needed(&self) -> Result<()> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| VectorError::Corrupted("poisoned lock".into()))?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let total = guard.slots.len();
         let deleted = total.saturating_sub(guard.active_slots);
         if deleted >= 256 && deleted * 10 >= total * 3 {
@@ -142,10 +136,7 @@ impl MmapVectorStore {
 
     /// Force compaction of deleted vector slots.
     pub fn compact(&self) -> Result<()> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| VectorError::Corrupted("poisoned lock".into()))?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.compact(&self.dir_path)
     }
 
@@ -161,10 +152,7 @@ impl MmapVectorStore {
             return Ok(Vec::new());
         }
 
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| VectorError::Corrupted("poisoned lock".into()))?;
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
 
         if guard.active_slots == 0 || guard.dim == 0 {
             return Ok(Vec::new());
@@ -198,7 +186,8 @@ impl MmapVectorStore {
                     .filter_map(|id| {
                         let doc_idx = *guard.doc_to_idx.get(id.as_str())?;
                         let slot_idx = guard.doc_slot[doc_idx as usize]?;
-                        let score = score_slot(raw_bytes, slot_idx as usize, stride, dim, q_scale, &q_i8);
+                        let score =
+                            score_slot(raw_bytes, slot_idx as usize, stride, dim, q_scale, &q_i8);
                         Some((score, doc_idx))
                     })
                     .collect()
@@ -209,7 +198,15 @@ impl MmapVectorStore {
                         mask[idx as usize] = true;
                     }
                 }
-                scan_slots(&guard.slots, raw_bytes, stride, dim, q_scale, &q_i8, Some(&mask))
+                scan_slots(
+                    &guard.slots,
+                    raw_bytes,
+                    stride,
+                    dim,
+                    q_scale,
+                    &q_i8,
+                    Some(&mask),
+                )
             }
         } else {
             scan_slots(&guard.slots, raw_bytes, stride, dim, q_scale, &q_i8, None)
@@ -401,7 +398,11 @@ impl StoreInner {
         };
         self.ensure_initialized(dim)?;
         if batch.iter().any(|(_, v)| !v.is_empty() && v.len() != dim) {
-            let got = batch.iter().map(|(_, v)| v.len()).find(|&l| l != dim).unwrap_or(0);
+            let got = batch
+                .iter()
+                .map(|(_, v)| v.len())
+                .find(|&l| l != dim)
+                .unwrap_or(0);
             return Err(VectorError::DimensionMismatch { expected: dim, got });
         }
 

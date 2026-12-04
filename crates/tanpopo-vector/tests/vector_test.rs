@@ -5,7 +5,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tanpopo_vector::{
-    DocText, EmbedPreset, EmbedConfig, Embedder, HttpEmbedder, MmapVectorStore,
+    DocText, EmbedConfig, EmbedPreset, Embedder, HttpEmbedder, MmapVectorStore,
     doc_representative_text,
 };
 use tempfile::TempDir;
@@ -16,13 +16,21 @@ fn test_doc_representative_text() {
     let d = json!({"title": "T", "summary": "要約", "content": "本文"});
     assert_eq!(
         doc_representative_text(&d, 100),
-        Some(DocText { title: Some("T".into()), text: "要約".into() })
+        Some(DocText {
+            title: Some("T".into()),
+            text: "要約".into()
+        })
     );
     // content truncated by chars (multibyte safe)
     let d = json!({"title": "T", "content": "あいうえお"});
     assert_eq!(doc_representative_text(&d, 3).unwrap().text, "あいう");
     // title-only fallback, and empty doc
-    assert_eq!(doc_representative_text(&json!({"title": "T"}), 10).unwrap().text, "T");
+    assert_eq!(
+        doc_representative_text(&json!({"title": "T"}), 10)
+            .unwrap()
+            .text,
+        "T"
+    );
     assert!(doc_representative_text(&json!({"n": 1}), 10).is_none());
 }
 

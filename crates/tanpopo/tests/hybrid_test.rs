@@ -200,7 +200,10 @@ async fn test_hybrid_search_rrf_doc_embedding_filter_and_mcp() {
     assert!(hits[0]["_hybrid"]["vector_rank"].is_number());
 
     // doc2 was found purely via dense vector similarity
-    let doc2_hit = hits.iter().find(|h| h["_id"] == "doc2").expect("doc2 in hybrid hits");
+    let doc2_hit = hits
+        .iter()
+        .find(|h| h["_id"] == "doc2")
+        .expect("doc2 in hybrid hits");
     assert!(doc2_hit["_hybrid"]["bm25_rank"].is_null());
     assert!(doc2_hit["_hybrid"]["vector_rank"].is_number());
 
@@ -250,9 +253,12 @@ async fn test_hybrid_search_rrf_doc_embedding_filter_and_mcp() {
 
     // 8. Test _bulk indexing + delete synchronization across BM25 and MmapVectorStore
     let bulk_ndjson = concat!(
-        r#"{"index":{"_id":"doc4"}}"#, "\n",
-        r#"{"title":"伊丹空港 滑走路整備","category":"report","content":"滑走路の舗装および耐震補強工事。"}"#, "\n",
-        r#"{"delete":{"_id":"doc3"}}"#, "\n"
+        r#"{"index":{"_id":"doc4"}}"#,
+        "\n",
+        r#"{"title":"伊丹空港 滑走路整備","category":"report","content":"滑走路の舗装および耐震補強工事。"}"#,
+        "\n",
+        r#"{"delete":{"_id":"doc3"}}"#,
+        "\n"
     );
     let bulk_req = Request::builder()
         .method(Method::POST)

@@ -162,7 +162,7 @@ pub fn linear_combination_fusion(
 
     let mut map: HashMap<(String, String), FusedCandidate> = HashMap::new();
 
-    for (idx, (c, norm)) in bm25_list.iter().zip(norm_bm25.into_iter()).enumerate() {
+    for (idx, (c, norm)) in bm25_list.iter().zip(norm_bm25).enumerate() {
         let key = (c.index_name.clone(), c.doc_id.clone());
         let entry = map.entry(key).or_insert_with(|| FusedCandidate {
             index_name: c.index_name.clone(),
@@ -179,7 +179,7 @@ pub fn linear_combination_fusion(
         entry.bm25_score = Some(c.score);
     }
 
-    for (idx, (c, norm)) in vector_list.iter().zip(norm_vec.into_iter()).enumerate() {
+    for (idx, (c, norm)) in vector_list.iter().zip(norm_vec).enumerate() {
         let key = (c.index_name.clone(), c.doc_id.clone());
         let entry = map.entry(key).or_insert_with(|| FusedCandidate {
             index_name: c.index_name.clone(),

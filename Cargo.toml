@@ -29,4 +29,3 @@ tower = { version = "0.5", features = ["util"] }
 
 tanpopo-bm25 = { path = "crates/tanpopo-bm25" }
 tanpopo-vector = { path = "crates/tanpopo-vector" }
-tanpopo = { path = "crates/tanpopo" }

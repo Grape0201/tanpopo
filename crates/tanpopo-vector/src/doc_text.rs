@@ -39,8 +39,5 @@ pub fn doc_representative_text(doc: &Value, max_chars: usize) -> Option<DocText>
     if !text.is_empty() {
         return Some(DocText { title, text });
     }
-    title.clone().map(|t| DocText {
-        title,
-        text: t,
-    })
+    title.clone().map(|t| DocText { title, text: t })
 }

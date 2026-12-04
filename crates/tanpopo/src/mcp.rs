@@ -2,13 +2,14 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tanpopo_bm25::index::AppError;
-use tanpopo_bm25::mcp::{
-    DEFAULT_MCP_MAX_FIELD_CHARS, PROTOCOL_VERSION, handle_get_document, handle_search_in_document,
+use tanpopo_bm25::doc_ops::{
+    DEFAULT_MCP_MAX_FIELD_CHARS, handle_get_document, handle_search_in_document,
 };
-use tanpopo_bm25::server::{AnalyzeRequest, run_analyze};
+use tanpopo_bm25::index::{AnalyzeRequest, AppError};
 
 use crate::engine::HybridManager;
+
+pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
 fn tool_definitions() -> Value {
     json!([
@@ -21,7 +22,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "search",
-            "description": "Hybrid Japanese search combining BM25 (Sudachi + Tantivy) and dense vector similarity (RRF) with filters, aggregations, line-numbered highlights, and token diagnostics.",
+            "description": "Hybrid Japanese search combining BM25 (Sudachi + Tantivy) and dense vector similarity (RRF) with filters, aggregations, line-numbered highlights, and token diagnostics. Long text fields in _source are truncated to max_field_chars (default: 500; pass 0 for full text).",
             "inputSchema": { "type": "object", "properties": {
                 "index": { "type": "string", "description": "Index name, wildcard or comma-separated list. Default: all." },
                 "q": { "type": "string", "description": "Simple query string (e.g. 空港 AND 京都, or natural language query)." },
@@ -86,10 +87,7 @@ async fn call_tool(mgr: &HybridManager, name: &str, args: &Value) -> Result<Valu
             let indices = mgr.bm25().resolve_indices(pattern)?;
             let mut out = Vec::with_capacity(indices.len());
             for i in indices {
-                let (vec_docs, vec_dim) = mgr
-                    .get_or_open_vector_store(&i.name)
-                    .map(|s| (s.active_doc_count(), s.dim()))
-                    .unwrap_or((0, 0));
+                let (vec_docs, vec_dim) = mgr.vector_stats(&i.name);
                 out.push(json!({
                     "index": i.name,
                     "docs_count": i.doc_count(),
@@ -107,9 +105,9 @@ async fn call_tool(mgr: &HybridManager, name: &str, args: &Value) -> Result<Valu
             let mut req_val = args.clone();
             if let Some(obj) = req_val.as_object_mut() {
                 let has_query = q_param.is_some_and(|s| !s.trim().is_empty())
-                    || obj
-                        .get("query")
-                        .is_some_and(|q| !q.is_null() && q.as_object().is_some_and(|o| !o.is_empty()));
+                    || obj.get("query").is_some_and(|q| {
+                        !q.is_null() && q.as_object().is_some_and(|o| !o.is_empty())
+                    });
                 if !obj.contains_key("max_field_chars") {
                     obj.insert("max_field_chars".into(), json!(DEFAULT_MCP_MAX_FIELD_CHARS));
                 }
@@ -132,7 +130,8 @@ async fn call_tool(mgr: &HybridManager, name: &str, args: &Value) -> Result<Valu
                 .and_then(|v| v.as_str())
                 .map(|i| mgr.bm25().get_index(i))
                 .transpose()?;
-            Ok(run_analyze(mgr.bm25(), managed.as_ref(), req)?.0)
+            let tokens = mgr.bm25().analyze(managed.as_deref(), req)?;
+            Ok(json!({ "tokens": tokens }))
         }
         other => Err(AppError::BadRequest(format!("unknown tool [{other}]"))),
     }
@@ -153,7 +152,10 @@ async fn handle_one(mgr: &HybridManager, msg: &Value) -> Option<Value> {
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             Ok(match call_tool(mgr, name, &args).await {
                 Ok(v) => json!({
                     "content": [{ "type": "text", "text": v.to_string() }],

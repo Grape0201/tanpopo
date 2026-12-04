@@ -191,7 +191,8 @@ impl HttpEmbedder {
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| VectorError::Embed(e.to_string()))?;
 
-        let resp_bytes = http_post_json(&self.cfg.url, self.cfg.api_key.as_deref(), &body_bytes).await?;
+        let resp_bytes =
+            http_post_json(&self.cfg.url, self.cfg.api_key.as_deref(), &body_bytes).await?;
 
         #[derive(Deserialize)]
         struct EmbedItem {
@@ -304,10 +305,11 @@ async fn http_post_json(url: &str, api_key: Option<&str>, body: &[u8]) -> Result
         format!("{host_port}:80")
     };
 
-    let mut stream = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(&connect_addr))
-        .await
-        .map_err(|_| VectorError::Embed(format!("timeout connecting to {connect_addr}")))?
-        .map_err(|e| VectorError::Embed(format!("failed connecting to {connect_addr}: {e}")))?;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(&connect_addr))
+            .await
+            .map_err(|_| VectorError::Embed(format!("timeout connecting to {connect_addr}")))?
+            .map_err(|e| VectorError::Embed(format!("failed connecting to {connect_addr}: {e}")))?;
 
     let mut req_header = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -328,7 +330,9 @@ async fn http_post_json(url: &str, api_key: Option<&str>, body: &[u8]) -> Result
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| VectorError::Embed("malformed HTTP response from embedding server".into()))?;
+        .ok_or_else(|| {
+            VectorError::Embed("malformed HTTP response from embedding server".into())
+        })?;
 
     let headers_str = String::from_utf8_lossy(&raw[..header_end]);
     let status_line = headers_str.lines().next().unwrap_or("");
@@ -339,9 +343,10 @@ async fn http_post_json(url: &str, api_key: Option<&str>, body: &[u8]) -> Result
         .unwrap_or(500);
 
     let payload_slice = &raw[header_end + 4..];
-    let is_chunked = headers_str
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let is_chunked = headers_str.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
 
     let decoded = if is_chunked {
         decode_chunked(payload_slice)?
@@ -361,10 +366,7 @@ async fn http_post_json(url: &str, api_key: Option<&str>, body: &[u8]) -> Result
 
 fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(line_end) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(line_end) = input.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&input[..line_end])
             .unwrap_or("0")
             .split(';')
