@@ -3,7 +3,7 @@ pub mod embed;
 pub mod store;
 
 pub use doc_text::{DocText, doc_representative_text};
-pub use embed::{EmbedConfig, EmbedPreset, Embedder, HttpEmbedder};
+pub use embed::{EmbedConfig, EmbedPreset, Embedder, EmbedderInfo, HttpEmbedder};
 pub use store::{MmapVectorStore, VectorHit};
 
 use thiserror::Error;
@@ -14,6 +14,8 @@ pub enum VectorError {
     Io(#[from] std::io::Error),
     #[error("dimension mismatch: expected {expected}, got {got}")]
     DimensionMismatch { expected: usize, got: usize },
+    #[error("embedding model mismatch: expected {expected}, got {got}")]
+    ModelMismatch { expected: String, got: String },
     #[error("embedding error: {0}")]
     Embed(String),
     #[error("corrupted vector store: {0}")]

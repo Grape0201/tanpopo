@@ -50,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let hybrid_mgr = Arc::new(HybridManager::new(bm25_mgr, embedder)?);
+    hybrid_mgr.verify_embedder_consistency().await?;
 
     if mcp_stdio {
         return Ok(

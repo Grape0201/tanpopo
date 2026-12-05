@@ -155,6 +155,13 @@ impl EmbedConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct EmbedderInfo {
+    pub model: String,
+    pub available_models: Vec<String>,
+    pub dim: usize,
+}
+
 #[async_trait]
 pub trait Embedder: Send + Sync {
     async fn embed_query(&self, query: &str) -> Result<Vec<f32>>;
@@ -163,6 +170,30 @@ pub trait Embedder: Send + Sync {
     /// Max characters of document body fed to `embed_documents`.
     fn doc_embed_chars(&self) -> usize {
         DEFAULT_DOC_EMBED_CHARS
+    }
+    /// Embedding model identifier used by this embedder.
+    fn model_name(&self) -> &str {
+        ""
+    }
+    /// Probes available models and vector dimension from the embedding endpoint.
+    async fn probe_info(&self) -> Result<EmbedderInfo> {
+        let vec = self.embed_query("tanpopo").await?;
+        let dim = vec.len();
+        if dim == 0 {
+            return Err(VectorError::Embed(
+                "embedding endpoint returned empty vector".into(),
+            ));
+        }
+        let model = self.model_name().to_string();
+        Ok(EmbedderInfo {
+            available_models: if model.is_empty() {
+                Vec::new()
+            } else {
+                vec![model.clone()]
+            },
+            model,
+            dim,
+        })
     }
 }
 
@@ -191,8 +222,13 @@ impl HttpEmbedder {
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| VectorError::Embed(e.to_string()))?;
 
-        let resp_bytes =
-            http_post_json(&self.cfg.url, self.cfg.api_key.as_deref(), &body_bytes).await?;
+        let resp_bytes = http_request(
+            "POST",
+            &self.cfg.url,
+            self.cfg.api_key.as_deref(),
+            Some(&body_bytes),
+        )
+        .await?;
 
         #[derive(Deserialize)]
         struct EmbedItem {
@@ -250,36 +286,109 @@ impl Embedder for HttpEmbedder {
     fn doc_embed_chars(&self) -> usize {
         self.cfg.doc_embed_chars
     }
+
+    fn model_name(&self) -> &str {
+        &self.cfg.model
+    }
+
+    async fn probe_info(&self) -> Result<EmbedderInfo> {
+        let models_url = derive_models_url(&self.cfg.url);
+        let resp_bytes =
+            http_request("GET", &models_url, self.cfg.api_key.as_deref(), None).await?;
+
+        #[derive(Deserialize)]
+        struct ModelEntry {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct ModelsResponse {
+            data: Vec<ModelEntry>,
+        }
+
+        let parsed: ModelsResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
+            let preview = String::from_utf8_lossy(&resp_bytes);
+            VectorError::Embed(format!(
+                "invalid {models_url} response ({e}): {preview}"
+            ))
+        })?;
+        let available_models: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
+        if !available_models.iter().any(|id| id == &self.cfg.model) {
+            return Err(VectorError::Embed(format!(
+                "configured model '{}' not found in {} (available: {:?})",
+                self.cfg.model, models_url, available_models
+            )));
+        }
+
+        let vec = self
+            .embed_raw_batch(&["tanpopo".to_string()])
+            .await?
+            .pop()
+            .ok_or_else(|| VectorError::Embed("empty embedding probe response".into()))?;
+        let dim = vec.len();
+        if dim == 0 {
+            return Err(VectorError::Embed(
+                "embedding probe returned 0-dimensional vector".into(),
+            ));
+        }
+
+        Ok(EmbedderInfo {
+            model: self.cfg.model.clone(),
+            available_models,
+            dim,
+        })
+    }
 }
 
-async fn http_post_json(url: &str, api_key: Option<&str>, body: &[u8]) -> Result<Vec<u8>> {
+fn derive_models_url(embed_url: &str) -> String {
+    let trimmed = embed_url.trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/embeddings") {
+        format!("{prefix}/models")
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/models")
+    } else {
+        format!("{trimmed}/models")
+    }
+}
+
+async fn http_request(
+    method: &str,
+    url: &str,
+    api_key: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     // shortcut: HTTPS URLs delegate to system curl to avoid pulling in TLS crates; use http:// for local TEI/vLLM/Ollama
     if url.starts_with("https://") {
+        let method_owned = method.to_string();
         let url_owned = url.to_string();
         let key_owned = api_key.map(String::from);
-        let body_owned = body.to_vec();
+        let body_owned = body.map(|b| b.to_vec());
         return tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let mut cmd = std::process::Command::new("curl");
             cmd.arg("-sS")
                 .arg("--fail-with-body")
                 .arg("-X")
-                .arg("POST")
-                .arg(&url_owned)
-                .arg("-H")
-                .arg("Content-Type: application/json");
+                .arg(&method_owned)
+                .arg(&url_owned);
+            if body_owned.is_some() {
+                cmd.arg("-H").arg("Content-Type: application/json");
+            }
             if let Some(key) = key_owned {
                 cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
             }
-            cmd.arg("--data-binary").arg("@-");
-            cmd.stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
+            if body_owned.is_some() {
+                cmd.arg("--data-binary").arg("@-");
+                cmd.stdin(std::process::Stdio::piped());
+            }
+            cmd.stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             let mut child = cmd
                 .spawn()
                 .map_err(|e| VectorError::Embed(format!("failed to spawn curl for https: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(&body_owned)?;
+            if let Some(bytes) = body_owned {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(&bytes)?;
+                }
             }
             let out = child.wait_with_output()?;
             if !out.status.success() {
@@ -312,16 +421,23 @@ async fn http_post_json(url: &str, api_key: Option<&str>, body: &[u8]) -> Result
             .map_err(|e| VectorError::Embed(format!("failed connecting to {connect_addr}: {e}")))?;
 
     let mut req_header = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n"
     );
+    if let Some(b) = body {
+        req_header.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    }
     if let Some(key) = api_key {
         req_header.push_str(&format!("Authorization: Bearer {key}\r\n"));
     }
     req_header.push_str("\r\n");
 
     stream.write_all(req_header.as_bytes()).await?;
-    stream.write_all(body).await?;
+    if let Some(b) = body {
+        stream.write_all(b).await?;
+    }
     stream.flush().await?;
 
     let mut raw = Vec::new();

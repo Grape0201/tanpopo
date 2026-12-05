@@ -93,6 +93,7 @@ async fn call_tool(mgr: &HybridManager, name: &str, args: &Value) -> Result<Valu
                     "docs_count": i.doc_count(),
                     "vector_docs_count": vec_docs,
                     "vector_dim": vec_dim,
+                    "vector_model": mgr.vector_model(&i.name),
                     "settings": i.meta.settings,
                     "mappings": i.meta.mappings,
                 }));

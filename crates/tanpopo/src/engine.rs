@@ -17,7 +17,9 @@ use crate::fusion::{
 
 fn map_vec_err(err: VectorError) -> AppError {
     match err {
-        VectorError::DimensionMismatch { .. } => AppError::BadRequest(err.to_string()),
+        VectorError::DimensionMismatch { .. } | VectorError::ModelMismatch { .. } => {
+            AppError::BadRequest(err.to_string())
+        }
         other => AppError::Internal(other.to_string()),
     }
 }
@@ -107,6 +109,51 @@ impl HybridManager {
             .unwrap_or((0, 0))
     }
 
+    pub fn vector_model(&self, index_name: &str) -> Option<String> {
+        self.get_existing_vector_store(index_name)
+            .ok()
+            .flatten()
+            .and_then(|s| s.model())
+    }
+
+    /// Probes the configured embedding endpoint (`/v1/models` + `/v1/embeddings`)
+    /// and verifies that all existing non-empty vector indices match the configured model and dimension.
+    pub async fn verify_embedder_consistency(&self) -> Result<(), AppError> {
+        let Some(ref embedder) = self.embedder else {
+            return Ok(());
+        };
+        let info = embedder
+            .probe_info()
+            .await
+            .map_err(|e| AppError::Internal(format!("embedding server startup check failed: {e}")))?;
+
+        tracing::info!(
+            "Embedding server verified: model={} dim={} available_models={:?}",
+            info.model,
+            info.dim,
+            info.available_models
+        );
+
+        let indices = self.bm25.resolve_indices(None)?;
+        for idx in indices {
+            let Some(store) = self.get_existing_vector_store(&idx.name)? else {
+                continue;
+            };
+            let stored_dim = store.dim();
+            if stored_dim == 0 {
+                continue;
+            }
+            let stored_model = store.model();
+            if stored_model.as_deref() != Some(info.model.as_str()) || stored_dim != info.dim {
+                return Err(AppError::Internal(format!(
+                    "index [{}] vector store mismatch: stored model={:?} dim={}, configured model='{}' dim={}. Re-index or switch back to the matching embedding model.",
+                    idx.name, stored_model, stored_dim, info.model, info.dim
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_index(
         &self,
         name: &str,
@@ -154,7 +201,9 @@ impl HybridManager {
                 .await?;
             if !upserts.is_empty() {
                 let store = self.get_or_open_vector_store(index_name)?;
-                store.upsert_batch(&upserts).map_err(map_vec_err)?;
+                store
+                    .upsert_batch_with_model(&upserts, embedder.model_name())
+                    .map_err(map_vec_err)?;
             }
         }
 
@@ -296,7 +345,9 @@ impl HybridManager {
                 let batch_upserts = self.embed_docs(embedder.as_ref(), docs).await?;
                 if !batch_upserts.is_empty() {
                     let store = self.get_or_open_vector_store(&index_name)?;
-                    store.upsert_batch(&batch_upserts).map_err(map_vec_err)?;
+                    store
+                        .upsert_batch_with_model(&batch_upserts, embedder.model_name())
+                        .map_err(map_vec_err)?;
                 }
             }
         }

@@ -178,8 +178,10 @@ async fn cat_indices_handler(State(mgr): State<SharedState>) -> ApiResult<Json<V
     for item in &mut list {
         if let Some(name) = item.get("index").and_then(|v| v.as_str()) {
             let (vec_docs, vec_dim) = mgr.vector_stats(name);
+            let vec_model = mgr.vector_model(name);
             item["vectors.count"] = json!(vec_docs);
             item["vectors.dim"] = json!(vec_dim);
+            item["vectors.model"] = json!(vec_model);
         }
     }
     Ok(Json(Value::Array(list)))
@@ -223,6 +225,7 @@ async fn get_index_handler(
 ) -> ApiResult<Json<Value>> {
     let managed = mgr.bm25().get_index(&index)?;
     let (vec_docs, vec_dim) = mgr.vector_stats(&index);
+    let vec_model = mgr.vector_model(&index);
     Ok(Json(json!({
         index: {
             "settings": &managed.meta.settings,
@@ -230,6 +233,7 @@ async fn get_index_handler(
             "docs_count": managed.doc_count(),
             "vector_docs_count": vec_docs,
             "vector_dim": vec_dim,
+            "vector_model": vec_model,
         }
     })))
 }

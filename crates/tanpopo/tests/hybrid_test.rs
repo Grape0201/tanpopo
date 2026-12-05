@@ -66,28 +66,49 @@ fn semantic_vector_for_text(text: &str) -> [f32; 4] {
     v
 }
 
-async fn spawn_mock_embedding_server() -> String {
-    let app = Router::new().route(
-        "/v1/embeddings",
-        post(|Json(body): Json<Value>| async move {
-            let arr = body["input"].as_array().unwrap();
-            let mut data = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let s = item.as_str().unwrap_or("");
-                let emb = semantic_vector_for_text(s);
-                data.push(json!({
-                    "object": "embedding",
-                    "index": idx,
-                    "embedding": emb,
-                }));
-            }
-            Json(json!({
-                "object": "list",
-                "data": data,
-                "model": body["model"],
-            }))
-        }),
-    );
+async fn spawn_mock_embedding_server_with(models: Vec<&'static str>, dim: usize) -> String {
+    use axum::routing::get;
+
+    let models_owned: Vec<String> = models.into_iter().map(String::from).collect();
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let list = models_owned.clone();
+                async move {
+                    let data: Vec<Value> = list
+                        .into_iter()
+                        .map(|id| json!({ "id": id, "object": "model" }))
+                        .collect();
+                    Json(json!({ "object": "list", "data": data }))
+                }
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<Value>| async move {
+                let arr = body["input"].as_array().unwrap();
+                let mut data = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let s = item.as_str().unwrap_or("");
+                    let emb = if dim == 4 {
+                        semantic_vector_for_text(s).to_vec()
+                    } else {
+                        vec![0.5f32; dim]
+                    };
+                    data.push(json!({
+                        "object": "embedding",
+                        "index": idx,
+                        "embedding": emb,
+                    }));
+                }
+                Json(json!({
+                    "object": "list",
+                    "data": data,
+                    "model": body["model"],
+                }))
+            }),
+        );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -95,6 +116,10 @@ async fn spawn_mock_embedding_server() -> String {
         axum::serve(listener, app).await.unwrap();
     });
     format!("http://{addr}/v1/embeddings")
+}
+
+async fn spawn_mock_embedding_server() -> String {
+    spawn_mock_embedding_server_with(vec!["cl-nagoya/ruri-v3-310m"], 4).await
 }
 
 #[tokio::test]
@@ -345,5 +370,92 @@ async fn test_hybrid_preserves_vectors_across_auto_rebuild() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(res["hits"]["total"]["value"], 1);
         assert_eq!(res["hits"]["hits"][0]["_id"], "doc1");
+    }
+}
+
+#[tokio::test]
+async fn test_startup_embedding_consistency_checks() {
+    let data_dir = TempDir::new().unwrap();
+    let mock_url_4d = spawn_mock_embedding_server_with(
+        vec!["cl-nagoya/ruri-v3-310m", "other-model-4d"],
+        4,
+    )
+    .await;
+    let mock_url_8d =
+        spawn_mock_embedding_server_with(vec!["cl-nagoya/ruri-v3-310m"], 8).await;
+
+    // 1. Index a document with ruri-v3-310m (dim=4)
+    {
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &mock_url_4d,
+            "cl-nagoya/ruri-v3-310m",
+        )));
+        let hybrid = Arc::new(HybridManager::new(bm25, Some(embedder)).unwrap());
+        hybrid.verify_embedder_consistency().await.unwrap();
+        let app = build_router(hybrid);
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            "/articles/_doc/1?refresh=true",
+            Some(json!({ "title": "関空の滑走路" })),
+        )
+        .await;
+        assert!(status.is_success());
+    }
+
+    // 2. Restart with matching model and dim -> succeeds
+    {
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &mock_url_4d,
+            "cl-nagoya/ruri-v3-310m",
+        )));
+        let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
+        hybrid.verify_embedder_consistency().await.unwrap();
+        assert_eq!(
+            hybrid.vector_model("articles").as_deref(),
+            Some("cl-nagoya/ruri-v3-310m")
+        );
+    }
+
+    // 3. Restart with different model (even same 4-dim) -> fails
+    {
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &mock_url_4d,
+            "other-model-4d",
+        )));
+        let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
+        let err = hybrid.verify_embedder_consistency().await.unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+    }
+
+    // 4. Restart with same model name but different dim (8-dim) -> fails
+    {
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &mock_url_8d,
+            "cl-nagoya/ruri-v3-310m",
+        )));
+        let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
+        let err = hybrid.verify_embedder_consistency().await.unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+    }
+
+    // 5. Restart with model missing from /v1/models -> fails
+    {
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &mock_url_4d,
+            "not-served-model",
+        )));
+        let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
+        assert!(hybrid.verify_embedder_consistency().await.is_err());
     }
 }

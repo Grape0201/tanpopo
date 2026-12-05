@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, VectorError};
 
-const META_MAGIC: &[u8; 4] = b"TPV2";
+const META_MAGIC: &[u8; 4] = b"TPV3";
 const VEC_FILENAME: &str = "vectors.sq8";
 const META_FILENAME: &str = "vectors.meta";
 
@@ -30,6 +30,7 @@ struct SlotMeta {
 struct StoreInner {
     dim: usize,
     stride: usize,
+    model: Option<String>,
     vec_file: File,
     meta_file: File,
     mmap: Option<Mmap>,
@@ -74,6 +75,7 @@ impl MmapVectorStore {
         let mut inner = StoreInner {
             dim: 0,
             stride: 0,
+            model: None,
             vec_file,
             meta_file,
             mmap: None,
@@ -95,6 +97,14 @@ impl MmapVectorStore {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).dim
     }
 
+    pub fn model(&self) -> Option<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .model
+            .clone()
+    }
+
     /// Number of documents that currently have a live vector.
     pub fn active_doc_count(&self) -> usize {
         self.inner
@@ -110,11 +120,16 @@ impl MmapVectorStore {
 
     /// Upsert vectors for a batch of documents in a single disk flush & mmap reload.
     pub fn upsert_batch(&self, batch: &[(String, Vec<f32>)]) -> Result<()> {
+        self.upsert_batch_with_model(batch, "")
+    }
+
+    /// Upsert vectors for a batch of documents, recording and validating `model`.
+    pub fn upsert_batch_with_model(&self, batch: &[(String, Vec<f32>)], model: &str) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.append_batch(batch)
+        guard.append_batch(batch, model)
     }
 
     /// Tombstone the vector belonging to `doc_id`.
@@ -297,6 +312,18 @@ impl StoreInner {
         self.active_slots += 1;
     }
 
+    fn write_meta_header<W: Write>(writer: &mut W, dim: usize, model: &str) -> Result<()> {
+        let model_bytes = model.as_bytes();
+        let model_len = u16::try_from(model_bytes.len()).map_err(|_| {
+            VectorError::Corrupted("embedding model name exceeds 65535 bytes".into())
+        })?;
+        writer.write_all(META_MAGIC)?;
+        writer.write_all(&(dim as u32).to_le_bytes())?;
+        writer.write_all(&model_len.to_le_bytes())?;
+        writer.write_all(model_bytes)?;
+        Ok(())
+    }
+
     fn load_existing(&mut self) -> Result<()> {
         let meta_len = self.meta_file.metadata()?.len();
         if meta_len == 0 {
@@ -309,13 +336,14 @@ impl StoreInner {
         reader.read_exact(&mut magic)?;
         if &magic != META_MAGIC {
             return Err(VectorError::Corrupted(
-                "invalid vectors.meta magic header (old chunk-based store? delete the vector files and re-index)".into(),
+                "invalid vectors.meta magic header (old store without model metadata? delete the vector files and re-index)".into(),
             ));
         }
 
         let mut dim_buf = [0u8; 4];
         reader.read_exact(&mut dim_buf)?;
         let dim = u32::from_le_bytes(dim_buf) as usize;
+        let model = Self::read_doc_id(&mut reader)?;
 
         let mut records = Vec::new();
         loop {
@@ -338,6 +366,7 @@ impl StoreInner {
 
         self.dim = dim;
         self.stride = Self::compute_stride(dim);
+        self.model = if model.is_empty() { None } else { Some(model) };
         self.slots.clear();
         self.doc_ids.clear();
         self.doc_to_idx.clear();
@@ -357,19 +386,32 @@ impl StoreInner {
         self.reload_mmap()
     }
 
-    fn ensure_initialized(&mut self, dim: usize) -> Result<()> {
+    fn ensure_initialized(&mut self, dim: usize, model: &str) -> Result<()> {
         if self.dim == 0 {
             self.dim = dim;
             self.stride = Self::compute_stride(dim);
+            self.model = if model.is_empty() {
+                None
+            } else {
+                Some(model.to_string())
+            };
             self.meta_file.seek(SeekFrom::Start(0))?;
-            self.meta_file.write_all(META_MAGIC)?;
-            self.meta_file.write_all(&(dim as u32).to_le_bytes())?;
+            Self::write_meta_header(&mut self.meta_file, dim, model)?;
             self.meta_file.flush()?;
-        } else if self.dim != dim {
-            return Err(VectorError::DimensionMismatch {
-                expected: self.dim,
-                got: dim,
-            });
+        } else {
+            if self.dim != dim {
+                return Err(VectorError::DimensionMismatch {
+                    expected: self.dim,
+                    got: dim,
+                });
+            }
+            let expected_model = self.model.as_deref().unwrap_or("");
+            if !model.is_empty() && !expected_model.is_empty() && expected_model != model {
+                return Err(VectorError::ModelMismatch {
+                    expected: expected_model.to_string(),
+                    got: model.to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -392,11 +434,11 @@ impl StoreInner {
         Ok(true)
     }
 
-    fn append_batch(&mut self, batch: &[(String, Vec<f32>)]) -> Result<()> {
+    fn append_batch(&mut self, batch: &[(String, Vec<f32>)], model: &str) -> Result<()> {
         let Some(dim) = batch.iter().map(|(_, v)| v.len()).find(|&d| d > 0) else {
             return Ok(());
         };
-        self.ensure_initialized(dim)?;
+        self.ensure_initialized(dim, model)?;
         if batch.iter().any(|(_, v)| !v.is_empty() && v.len() != dim) {
             let got = batch
                 .iter()
@@ -476,8 +518,7 @@ impl StoreInner {
             let mut tmp_vec = BufWriter::new(File::create(&tmp_vec_path)?);
             let mut tmp_meta = BufWriter::new(File::create(&tmp_meta_path)?);
 
-            tmp_meta.write_all(META_MAGIC)?;
-            tmp_meta.write_all(&(self.dim as u32).to_le_bytes())?;
+            Self::write_meta_header(&mut tmp_meta, self.dim, self.model.as_deref().unwrap_or(""))?;
 
             if let Some(ref mmap) = self.mmap {
                 let raw = mmap.as_ref();
