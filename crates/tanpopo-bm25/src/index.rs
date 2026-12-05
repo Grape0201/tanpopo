@@ -123,9 +123,17 @@ pub struct AnalysisSettings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbeddingSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexSettings {
     #[serde(default)]
     pub analysis: AnalysisSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingSettings>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

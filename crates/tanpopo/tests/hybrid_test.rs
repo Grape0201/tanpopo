@@ -421,7 +421,7 @@ async fn test_startup_embedding_consistency_checks() {
         );
     }
 
-    // 3. Restart with different model (even same 4-dim) -> fails
+    // 3. Restart with a different default TANPOPO_EMBED_MODEL while server still serves ruri -> succeeds!
     {
         let dict = build_fallback_dictionary().unwrap();
         let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
@@ -430,8 +430,22 @@ async fn test_startup_embedding_consistency_checks() {
             "other-model-4d",
         )));
         let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
+        hybrid.verify_embedder_consistency().await.unwrap();
+    }
+
+    // 3b. Restart when server no longer provides the index's stored model -> fails
+    {
+        let mock_url_only_other =
+            spawn_mock_embedding_server_with(vec!["other-model-4d"], 4).await;
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 = Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &mock_url_only_other,
+            "other-model-4d",
+        )));
+        let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
         let err = hybrid.verify_embedder_consistency().await.unwrap_err();
-        assert!(err.to_string().contains("mismatch"));
+        assert!(err.to_string().contains("not available"));
     }
 
     // 4. Restart with same model name but different dim (8-dim) -> fails
@@ -457,5 +471,176 @@ async fn test_startup_embedding_consistency_checks() {
         )));
         let hybrid = HybridManager::new(bm25, Some(embedder)).unwrap();
         assert!(hybrid.verify_embedder_consistency().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn test_per_index_embedding_model_creation_restart_and_cross_search() {
+    use axum::routing::get;
+    use std::sync::Mutex;
+
+    let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_models.clone();
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "cl-nagoya/ruri-v3-310m", "object": "model" },
+                        { "id": "google/embeddinggemma-300m", "object": "model" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_clone.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    let arr = body["input"].as_array().unwrap();
+                    let dim = if model == "google/embeddinggemma-300m" {
+                        8
+                    } else {
+                        4
+                    };
+                    let data: Vec<Value> = arr
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let s = item.as_str().unwrap_or("");
+                            let emb = if dim == 4 {
+                                semantic_vector_for_text(s).to_vec()
+                            } else {
+                                let mut v = vec![0.05f32; 8];
+                                if s.contains("関空") || s.contains("空港") {
+                                    v[0] = 1.0;
+                                }
+                                v
+                            };
+                            json!({ "object": "embedding", "index": idx, "embedding": emb })
+                        })
+                        .collect();
+                    Json(json!({ "object": "list", "data": data, "model": model }))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let embed_url = format!("http://{addr}/v1/embeddings");
+    let data_dir = TempDir::new().unwrap();
+
+    // 1. Create two indices with different models and index docs
+    {
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 =
+            Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &embed_url,
+            "cl-nagoya/ruri-v3-310m",
+        )));
+        let hybrid = Arc::new(HybridManager::new(bm25, Some(embedder)).unwrap());
+        hybrid.verify_embedder_consistency().await.unwrap();
+        let router = build_router(hybrid);
+
+        // Index A uses default ruri (4-dim)
+        let (status, _) = send_json(&router, Method::PUT, "/idx_ruri", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Index B uses embeddinggemma (8-dim)
+        let (status, _) = send_json(
+            &router,
+            Method::PUT,
+            "/idx_gemma",
+            Some(json!({
+                "settings": {
+                    "embedding": { "model": "google/embeddinggemma-300m" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Creating an index with an unavailable model returns 400
+        let (status, _) = send_json(
+            &router,
+            Method::PUT,
+            "/idx_bad",
+            Some(json!({
+                "settings": {
+                    "embedding": { "model": "non-existent/model" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (s1, _) = send_json(
+            &router,
+            Method::POST,
+            "/idx_ruri/_doc/1?refresh=true",
+            Some(json!({ "title": "関西国際空港の案内" })),
+        )
+        .await;
+        assert!(s1.is_success());
+
+        let (s2, _) = send_json(
+            &router,
+            Method::POST,
+            "/idx_gemma/_doc/1?refresh=true",
+            Some(json!({ "title": "関空の最新情報" })),
+        )
+        .await;
+        assert!(s2.is_success());
+    }
+
+    // 2. Restart and verify multi-model startup check + cross-index hybrid search
+    {
+        seen_models.lock().unwrap().clear();
+        let dict = build_fallback_dictionary().unwrap();
+        let bm25 =
+            Arc::new(IndexManager::new(data_dir.path().to_path_buf(), dict, 15_000_000).unwrap());
+        let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(EmbedConfig::new(
+            &embed_url,
+            "cl-nagoya/ruri-v3-310m",
+        )));
+        let hybrid = Arc::new(HybridManager::new(bm25, Some(embedder)).unwrap());
+        hybrid.verify_embedder_consistency().await.unwrap();
+
+        assert_eq!(
+            hybrid.vector_model("idx_ruri").as_deref(),
+            Some("cl-nagoya/ruri-v3-310m")
+        );
+        assert_eq!(
+            hybrid.vector_model("idx_gemma").as_deref(),
+            Some("google/embeddinggemma-300m")
+        );
+
+        let router = build_router(hybrid);
+        seen_models.lock().unwrap().clear();
+        let (status, res) = send_json(
+            &router,
+            Method::POST,
+            "/_search",
+            Some(json!({
+                "query": { "match": { "title": "関空" } },
+                "hybrid": { "enabled": true }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["hits"]["total"]["value"], 2);
+
+        let queried = seen_models.lock().unwrap().clone();
+        assert!(queried.contains(&"cl-nagoya/ruri-v3-310m".to_string()));
+        assert!(queried.contains(&"google/embeddinggemma-300m".to_string()));
     }
 }

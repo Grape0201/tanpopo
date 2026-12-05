@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -29,6 +29,7 @@ pub struct HybridManager {
     bm25: Arc<IndexManager>,
     embedder: Option<Arc<dyn Embedder>>,
     vector_stores: RwLock<BTreeMap<String, Arc<MmapVectorStore>>>,
+    available_models: RwLock<Option<Vec<String>>>,
 }
 
 impl HybridManager {
@@ -40,6 +41,7 @@ impl HybridManager {
             bm25,
             embedder,
             vector_stores: RwLock::new(BTreeMap::new()),
+            available_models: RwLock::new(None),
         };
         // Pre-open existing vector stores for indices that already have vector files on disk
         for idx in mgr.bm25.resolve_indices(None)? {
@@ -116,41 +118,139 @@ impl HybridManager {
             .and_then(|s| s.model())
     }
 
+    /// Resolves the embedding model to use for `index_name`:
+    /// 1) stored model in `vectors.meta`, 2) `settings.embedding.model`, 3) default `TANPOPO_EMBED_MODEL`.
+    pub fn resolve_index_model(&self, index_name: &str) -> String {
+        if let Some(m) = self.vector_model(index_name) {
+            return m;
+        }
+        if let Ok(managed) = self.bm25.get_index(index_name) {
+            if let Some(m) = managed
+                .meta
+                .settings
+                .embedding
+                .as_ref()
+                .and_then(|e| e.model.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                return m.to_string();
+            }
+        }
+        self.embedder
+            .as_ref()
+            .map(|e| e.model_name().to_string())
+            .unwrap_or_default()
+    }
+
     /// Probes the configured embedding endpoint (`/v1/models` + `/v1/embeddings`)
-    /// and verifies that all existing non-empty vector indices match the configured model and dimension.
+    /// and verifies that all existing indices match an available model and its dimension.
     pub async fn verify_embedder_consistency(&self) -> Result<(), AppError> {
         let Some(ref embedder) = self.embedder else {
             return Ok(());
         };
-        let info = embedder
-            .probe_info()
+        let available_models = embedder
+            .fetch_available_models()
             .await
             .map_err(|e| AppError::Internal(format!("embedding server startup check failed: {e}")))?;
+        *self
+            .available_models
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(available_models.clone());
 
-        tracing::info!(
-            "Embedding server verified: model={} dim={} available_models={:?}",
-            info.model,
-            info.dim,
-            info.available_models
-        );
+        let default_model = embedder.model_name();
+        if !default_model.is_empty() && !available_models.iter().any(|m| m == default_model) {
+            return Err(AppError::Internal(format!(
+                "configured default model '{default_model}' not found in /v1/models (available: {available_models:?})"
+            )));
+        }
+
+        let mut probed_dims: HashMap<String, usize> = HashMap::new();
+        if !default_model.is_empty() {
+            let dim = embedder
+                .probe_model_dim(default_model)
+                .await
+                .map_err(|e| AppError::Internal(format!("embedding probe failed for '{default_model}': {e}")))?;
+            probed_dims.insert(default_model.to_string(), dim);
+        }
 
         let indices = self.bm25.resolve_indices(None)?;
         for idx in indices {
-            let Some(store) = self.get_existing_vector_store(&idx.name)? else {
-                continue;
-            };
-            let stored_dim = store.dim();
-            if stored_dim == 0 {
-                continue;
-            }
-            let stored_model = store.model();
-            if stored_model.as_deref() != Some(info.model.as_str()) || stored_dim != info.dim {
-                return Err(AppError::Internal(format!(
-                    "index [{}] vector store mismatch: stored model={:?} dim={}, configured model='{}' dim={}. Re-index or switch back to the matching embedding model.",
-                    idx.name, stored_model, stored_dim, info.model, info.dim
-                )));
+            let settings_model = idx
+                .meta
+                .settings
+                .embedding
+                .as_ref()
+                .and_then(|e| e.model.as_deref())
+                .filter(|s| !s.is_empty());
+
+            let store = self.get_existing_vector_store(&idx.name)?;
+            let stored_dim = store.as_ref().map(|s| s.dim()).unwrap_or(0);
+            let stored_model = store.as_ref().and_then(|s| s.model());
+
+            if stored_dim > 0 {
+                let Some(ref s_model) = stored_model else {
+                    return Err(AppError::Internal(format!(
+                        "index [{}] has vectors (dim={stored_dim}) without a recorded embedding model; please re-index",
+                        idx.name
+                    )));
+                };
+                if let Some(cfg_model) = settings_model {
+                    if cfg_model != s_model {
+                        return Err(AppError::Internal(format!(
+                            "index [{}] settings.embedding.model='{}' conflicts with stored vector model='{}'",
+                            idx.name, cfg_model, s_model
+                        )));
+                    }
+                }
+                if !available_models.iter().any(|m| m == s_model) {
+                    return Err(AppError::Internal(format!(
+                        "index [{}] uses model '{}' which is not available on embedding server (available: {:?})",
+                        idx.name, s_model, available_models
+                    )));
+                }
+                let expected_dim = match probed_dims.get(s_model) {
+                    Some(&d) => d,
+                    None => {
+                        let d = embedder.probe_model_dim(s_model).await.map_err(|e| {
+                            AppError::Internal(format!(
+                                "embedding probe failed for index [{}] model '{}': {e}",
+                                idx.name, s_model
+                            ))
+                        })?;
+                        probed_dims.insert(s_model.clone(), d);
+                        d
+                    }
+                };
+                if stored_dim != expected_dim {
+                    return Err(AppError::Internal(format!(
+                        "index [{}] vector store mismatch for model '{}': stored dim={}, server dim={}",
+                        idx.name, s_model, stored_dim, expected_dim
+                    )));
+                }
+            } else if let Some(cfg_model) = settings_model {
+                if !available_models.iter().any(|m| m == cfg_model) {
+                    return Err(AppError::Internal(format!(
+                        "index [{}] configured model '{}' is not available on embedding server (available: {:?})",
+                        idx.name, cfg_model, available_models
+                    )));
+                }
+                if !probed_dims.contains_key(cfg_model) {
+                    let d = embedder.probe_model_dim(cfg_model).await.map_err(|e| {
+                        AppError::Internal(format!(
+                            "embedding probe failed for index [{}] model '{}': {e}",
+                            idx.name, cfg_model
+                        ))
+                    })?;
+                    probed_dims.insert(cfg_model.to_string(), d);
+                }
             }
         }
+
+        tracing::info!(
+            "Embedding server verified: default_model={} probed_models={:?}",
+            default_model,
+            probed_dims
+        );
         Ok(())
     }
 
@@ -159,6 +259,25 @@ impl HybridManager {
         name: &str,
         req: CreateIndexRequest,
     ) -> Result<Arc<ManagedIndex>, AppError> {
+        if let Some(cfg_model) = req
+            .settings
+            .embedding
+            .as_ref()
+            .and_then(|e| e.model.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(ref models) = *self
+                .available_models
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                if !models.iter().any(|m| m == cfg_model) {
+                    return Err(AppError::BadRequest(format!(
+                        "embedding model '{cfg_model}' is not available on embedding server (available: {models:?})"
+                    )));
+                }
+            }
+        }
         let managed = self.bm25.create_index(name, req)?;
         if self.has_embedder() {
             let _ = self.get_or_open_vector_store(name)?;
@@ -196,13 +315,14 @@ impl HybridManager {
         let (doc_id, created) = managed.index_document(id, doc_json.clone(), refresh)?;
 
         if let Some(ref embedder) = self.embedder {
+            let model = self.resolve_index_model(index_name);
             let upserts = self
-                .embed_docs(embedder.as_ref(), vec![(doc_id.clone(), doc_json)])
+                .embed_docs(embedder.as_ref(), &model, vec![(doc_id.clone(), doc_json)])
                 .await?;
             if !upserts.is_empty() {
                 let store = self.get_or_open_vector_store(index_name)?;
                 store
-                    .upsert_batch_with_model(&upserts, embedder.model_name())
+                    .upsert_batch_with_model(&upserts, &model)
                     .map_err(map_vec_err)?;
             }
         }
@@ -342,11 +462,12 @@ impl HybridManager {
 
         if let Some(ref embedder) = self.embedder {
             for (index_name, docs) in pending_docs_per_index {
-                let batch_upserts = self.embed_docs(embedder.as_ref(), docs).await?;
+                let model = self.resolve_index_model(&index_name);
+                let batch_upserts = self.embed_docs(embedder.as_ref(), &model, docs).await?;
                 if !batch_upserts.is_empty() {
                     let store = self.get_or_open_vector_store(&index_name)?;
                     store
-                        .upsert_batch_with_model(&batch_upserts, embedder.model_name())
+                        .upsert_batch_with_model(&batch_upserts, &model)
                         .map_err(map_vec_err)?;
                 }
             }
@@ -365,10 +486,11 @@ impl HybridManager {
         }))
     }
 
-    /// Embeds each document as one vector. Documents without usable text are skipped.
+    /// Embeds each document as one vector using `model`. Documents without usable text are skipped.
     async fn embed_docs(
         &self,
         embedder: &dyn Embedder,
+        model: &str,
         docs: Vec<(String, Value)>,
     ) -> Result<Vec<(String, Vec<f32>)>, AppError> {
         let max_chars = embedder.doc_embed_chars();
@@ -381,7 +503,7 @@ impl HybridManager {
             }
         }
         let vectors = embedder
-            .embed_documents(&texts)
+            .embed_documents_with_model(model, &texts)
             .await
             .map_err(map_vec_err)?;
         Ok(ids.into_iter().zip(vectors).collect())
@@ -443,11 +565,26 @@ impl HybridManager {
         let query_text = search_text.unwrap();
         let window_size = (from + size).max(50);
 
-        // 1. Embed query text & run BM25 candidate retrieval
-        let query_vec = embedder
-            .embed_query(&query_text)
-            .await
-            .map_err(map_vec_err)?;
+        // 1. Embed query text once per distinct model used by active target indices & run BM25 candidate retrieval
+        let mut active_stores: Vec<(&Arc<ManagedIndex>, Arc<MmapVectorStore>, String)> = Vec::new();
+        let mut query_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+        for idx in &indices {
+            let Some(store) = self.get_existing_vector_store(&idx.name)? else {
+                continue;
+            };
+            if store.active_doc_count() == 0 {
+                continue;
+            }
+            let model = self.resolve_index_model(&idx.name);
+            if !query_vecs.contains_key(&model) {
+                let qv = embedder
+                    .embed_query_with_model(&model, &query_text)
+                    .await
+                    .map_err(map_vec_err)?;
+                query_vecs.insert(model.clone(), qv);
+            }
+            active_stores.push((idx, store, model));
+        }
 
         let mut candidate_bm25_req = bm25_req.clone();
         candidate_bm25_req.from = Some(0);
@@ -462,16 +599,11 @@ impl HybridManager {
 
         // 2. Run Vector search across resolved indices (with Tantivy filter pushdown if present)
         let mut vector_candidates = Vec::new();
-        for idx in &indices {
-            let Some(store) = self.get_existing_vector_store(&idx.name)? else {
-                continue;
-            };
-            if store.active_doc_count() == 0 {
-                continue;
-            }
+        for (idx, store, model) in active_stores {
+            let query_vec = &query_vecs[&model];
             let filter_ids = evaluate_filter_doc_ids(idx, bm25_req.query.as_ref())?;
             let v_hits = store
-                .search(&query_vec, window_size, filter_ids.as_ref())
+                .search(query_vec, window_size, filter_ids.as_ref())
                 .map_err(map_vec_err)?;
             for vh in v_hits {
                 vector_candidates.push(RankedCandidate {

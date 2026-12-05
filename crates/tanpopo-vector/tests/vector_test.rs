@@ -254,3 +254,126 @@ async fn test_http_embedder_probe_info() {
     let missing_embedder = HttpEmbedder::new(EmbedConfig::new(&embed_url, "unknown/model"));
     assert!(missing_embedder.probe_info().await.is_err());
 }
+
+#[tokio::test]
+async fn test_http_embedder_with_model_switches_model_and_preset() {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+
+    let app = Router::new().route(
+        "/v1/embeddings",
+        post(move |Json(body): Json<Value>| {
+            let seen = seen_clone.clone();
+            async move {
+                let model = body["model"].as_str().unwrap().to_string();
+                let input = body["input"][0].as_str().unwrap().to_string();
+                seen.lock().unwrap().push((model.clone(), input));
+                Json(json!({
+                    "object": "list",
+                    "data": [{ "object": "embedding", "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] }],
+                    "model": model,
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let embedder = HttpEmbedder::new(EmbedConfig::new(
+        format!("http://{addr}/v1/embeddings"),
+        "cl-nagoya/ruri-v3-310m",
+    ));
+    embedder
+        .embed_query_with_model("google/embeddinggemma-300m", "東京駅")
+        .await
+        .unwrap();
+    embedder
+        .embed_documents_with_model(
+            "google/embeddinggemma-300m",
+            &[DocText {
+                title: Some("案内".into()),
+                text: "本文".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let log = seen.lock().unwrap();
+    assert_eq!(log[0].0, "google/embeddinggemma-300m");
+    assert_eq!(log[0].1, "task: search result | query: 東京駅");
+    assert_eq!(log[1].0, "google/embeddinggemma-300m");
+    assert_eq!(log[1].1, "title: 案内 | text: 本文");
+}
+
+#[tokio::test]
+async fn test_http_embedder_api_key() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+
+    fn is_authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            == Some("Bearer test-secret-key")
+    }
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                if !is_authorized(&headers) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            { "id": "text-embedding-3-small", "object": "model" }
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                if !is_authorized(&headers) {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "object": "list",
+                        "data": [{ "object": "embedding", "index": 0, "embedding": [0.25, 0.5, 0.75, 1.0] }],
+                        "model": body["model"],
+                    })),
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let embed_url = format!("http://{addr}/v1/embeddings");
+
+    let unauth_embedder = HttpEmbedder::new(EmbedConfig::new(&embed_url, "text-embedding-3-small"));
+    assert!(unauth_embedder.probe_info().await.is_err());
+    assert!(unauth_embedder.embed_query("hello").await.is_err());
+
+    let mut cfg = EmbedConfig::new(&embed_url, "text-embedding-3-small");
+    cfg.api_key = Some("test-secret-key".to_string());
+    let auth_embedder = HttpEmbedder::new(cfg);
+    let info = auth_embedder.probe_info().await.unwrap();
+    assert_eq!(info.model, "text-embedding-3-small");
+    assert_eq!(info.dim, 4);
+    let vec = auth_embedder.embed_query("hello").await.unwrap();
+    assert_eq!(vec, vec![0.25, 0.5, 0.75, 1.0]);
+}

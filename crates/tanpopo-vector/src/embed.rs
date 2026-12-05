@@ -167,31 +167,50 @@ pub trait Embedder: Send + Sync {
     async fn embed_query(&self, query: &str) -> Result<Vec<f32>>;
     /// Embeds one representative text per document (1 document = 1 vector), preserving order.
     async fn embed_documents(&self, docs: &[DocText]) -> Result<Vec<Vec<f32>>>;
+    /// Embeds a query using the specified model (defaults to `embed_query`).
+    async fn embed_query_with_model(&self, _model: &str, query: &str) -> Result<Vec<f32>> {
+        self.embed_query(query).await
+    }
+    /// Embeds documents using the specified model (defaults to `embed_documents`).
+    async fn embed_documents_with_model(
+        &self,
+        _model: &str,
+        docs: &[DocText],
+    ) -> Result<Vec<Vec<f32>>> {
+        self.embed_documents(docs).await
+    }
     /// Max characters of document body fed to `embed_documents`.
     fn doc_embed_chars(&self) -> usize {
         DEFAULT_DOC_EMBED_CHARS
     }
-    /// Embedding model identifier used by this embedder.
+    /// Default embedding model identifier used by this embedder.
     fn model_name(&self) -> &str {
         ""
     }
-    /// Probes available models and vector dimension from the embedding endpoint.
-    async fn probe_info(&self) -> Result<EmbedderInfo> {
-        let vec = self.embed_query("tanpopo").await?;
+    /// Lists available model identifiers from the embedding endpoint.
+    async fn fetch_available_models(&self) -> Result<Vec<String>> {
+        let m = self.model_name().to_string();
+        Ok(if m.is_empty() { Vec::new() } else { vec![m] })
+    }
+    /// Probes the vector dimension for `model` by embedding a single short string.
+    async fn probe_model_dim(&self, model: &str) -> Result<usize> {
+        let vec = self.embed_query_with_model(model, "tanpopo").await?;
         let dim = vec.len();
         if dim == 0 {
-            return Err(VectorError::Embed(
-                "embedding endpoint returned empty vector".into(),
-            ));
+            return Err(VectorError::Embed(format!(
+                "embedding probe for '{model}' returned 0-dimensional vector"
+            )));
         }
+        Ok(dim)
+    }
+    /// Probes available models and vector dimension for the default model.
+    async fn probe_info(&self) -> Result<EmbedderInfo> {
         let model = self.model_name().to_string();
+        let available_models = self.fetch_available_models().await?;
+        let dim = self.probe_model_dim(&model).await?;
         Ok(EmbedderInfo {
-            available_models: if model.is_empty() {
-                Vec::new()
-            } else {
-                vec![model.clone()]
-            },
             model,
+            available_models,
             dim,
         })
     }
@@ -211,12 +230,25 @@ impl HttpEmbedder {
         &self.cfg
     }
 
-    async fn embed_raw_batch(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn preset_for_model(&self, model: &str) -> EmbedPreset {
+        if model.is_empty() || model == self.cfg.model {
+            self.cfg.preset.clone()
+        } else {
+            EmbedPreset::from_model_name(model)
+        }
+    }
+
+    async fn embed_raw_batch(&self, model: &str, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
+        let effective_model = if model.is_empty() {
+            &self.cfg.model
+        } else {
+            model
+        };
         let payload = json!({
-            "model": self.cfg.model,
+            "model": effective_model,
             "input": inputs,
         });
         let body_bytes =
@@ -260,24 +292,38 @@ impl HttpEmbedder {
 #[async_trait]
 impl Embedder for HttpEmbedder {
     async fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        let formatted = self.cfg.preset.format_query(query);
-        let mut res = self.embed_raw_batch(&[formatted]).await?;
+        self.embed_query_with_model(&self.cfg.model, query).await
+    }
+
+    async fn embed_documents(&self, docs: &[DocText]) -> Result<Vec<Vec<f32>>> {
+        self.embed_documents_with_model(&self.cfg.model, docs).await
+    }
+
+    async fn embed_query_with_model(&self, model: &str, query: &str) -> Result<Vec<f32>> {
+        let preset = self.preset_for_model(model);
+        let formatted = preset.format_query(query);
+        let mut res = self.embed_raw_batch(model, &[formatted]).await?;
         res.pop()
             .ok_or_else(|| VectorError::Embed("empty embedding response".into()))
     }
 
-    async fn embed_documents(&self, docs: &[DocText]) -> Result<Vec<Vec<f32>>> {
+    async fn embed_documents_with_model(
+        &self,
+        model: &str,
+        docs: &[DocText],
+    ) -> Result<Vec<Vec<f32>>> {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
+        let preset = self.preset_for_model(model);
         let formatted: Vec<String> = docs
             .iter()
-            .map(|d| self.cfg.preset.format_passage(d.title.as_deref(), &d.text))
+            .map(|d| preset.format_passage(d.title.as_deref(), &d.text))
             .collect();
 
         let mut all_vectors = Vec::with_capacity(formatted.len());
         for batch in formatted.chunks(self.cfg.batch_size.max(1)) {
-            let vecs = self.embed_raw_batch(batch).await?;
+            let vecs = self.embed_raw_batch(model, batch).await?;
             all_vectors.extend(vecs);
         }
         Ok(all_vectors)
@@ -291,7 +337,7 @@ impl Embedder for HttpEmbedder {
         &self.cfg.model
     }
 
-    async fn probe_info(&self) -> Result<EmbedderInfo> {
+    async fn fetch_available_models(&self) -> Result<Vec<String>> {
         let models_url = derive_models_url(&self.cfg.url);
         let resp_bytes =
             http_request("GET", &models_url, self.cfg.api_key.as_deref(), None).await?;
@@ -311,26 +357,34 @@ impl Embedder for HttpEmbedder {
                 "invalid {models_url} response ({e}): {preview}"
             ))
         })?;
-        let available_models: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
-        if !available_models.iter().any(|id| id == &self.cfg.model) {
-            return Err(VectorError::Embed(format!(
-                "configured model '{}' not found in {} (available: {:?})",
-                self.cfg.model, models_url, available_models
-            )));
-        }
+        Ok(parsed.data.into_iter().map(|m| m.id).collect())
+    }
 
+    async fn probe_model_dim(&self, model: &str) -> Result<usize> {
         let vec = self
-            .embed_raw_batch(&["tanpopo".to_string()])
+            .embed_raw_batch(model, &["tanpopo".to_string()])
             .await?
             .pop()
             .ok_or_else(|| VectorError::Embed("empty embedding probe response".into()))?;
         let dim = vec.len();
         if dim == 0 {
-            return Err(VectorError::Embed(
-                "embedding probe returned 0-dimensional vector".into(),
-            ));
+            return Err(VectorError::Embed(format!(
+                "embedding probe for '{model}' returned 0-dimensional vector"
+            )));
         }
+        Ok(dim)
+    }
 
+    async fn probe_info(&self) -> Result<EmbedderInfo> {
+        let available_models = self.fetch_available_models().await?;
+        if !available_models.iter().any(|id| id == &self.cfg.model) {
+            let models_url = derive_models_url(&self.cfg.url);
+            return Err(VectorError::Embed(format!(
+                "configured model '{}' not found in {} (available: {:?})",
+                self.cfg.model, models_url, available_models
+            )));
+        }
+        let dim = self.probe_model_dim(&self.cfg.model).await?;
         Ok(EmbedderInfo {
             model: self.cfg.model.clone(),
             available_models,
