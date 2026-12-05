@@ -58,10 +58,14 @@ TANPOPO_SUDACHI_DICT_DIR="./resources" \
 TANPOPO_WRITER_HEAP_BYTES="15000000" \
 TANPOPO_EMBED_URL="http://127.0.0.1:8080/v1/embeddings" \
 TANPOPO_EMBED_MODEL="cl-nagoya/ruri-v3-310m" \
+TANPOPO_EMBED_API_KEY="your-api-key" \
 cargo run --release -p tanpopo
 ```
 
-> **補足**: 純粋な BM25 モードで動かす場合は `TANPOPO_EMBED_URL` を省略して `cargo run --release -p tanpopo` を実行してください。後方互換性のため、`TANPOPO_DICT_PATH="./resources/system.dic"` によるシステム辞書ファイルの明示指定も引き続き利用できます。
+> **補足**:
+> - 純粋な BM25 モードで動かす場合は `TANPOPO_EMBED_URL` を省略して `cargo run --release -p tanpopo` を実行してください。
+> - API キーが不要なローカルサーバ（TEI / vLLM / Ollama 等）を利用する場合は `TANPOPO_EMBED_API_KEY` を省略してください（設定時は `Authorization: Bearer <key>` ヘッダが付与されます）。
+> - 後方互換性のため、`TANPOPO_DICT_PATH="./resources/system.dic"` によるシステム辞書ファイルの明示指定も引き続き利用できます。
 
 ### 3. API 使用例
 

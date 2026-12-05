@@ -4,4 +4,4 @@
 /test_client
 /data
 /user_dict/test.csv
-
+.env
