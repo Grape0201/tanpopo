@@ -144,6 +144,12 @@ impl MmapVectorStore {
         let total = guard.slots.len();
         let deleted = total.saturating_sub(guard.active_slots);
         if deleted >= 256 && deleted * 10 >= total * 3 {
+            tracing::info!(
+                dir = %self.dir_path.display(),
+                total_slots = total,
+                deleted_slots = deleted,
+                "Compacting vector store"
+            );
             guard.compact(&self.dir_path)?;
         }
         Ok(())

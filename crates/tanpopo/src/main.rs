@@ -39,20 +39,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         writer_heap_bytes,
     )?);
 
-    let embedder: Option<Arc<dyn Embedder>> = EmbedConfig::from_env().map(|cfg| {
-        tracing::info!(
-            "Hybrid search enabled: embed_url={} model={} preset={:?}",
-            cfg.url,
-            cfg.model,
-            cfg.preset
-        );
-        Arc::new(HttpEmbedder::new(cfg)) as Arc<dyn Embedder>
-    });
+    let embedder: Option<Arc<dyn Embedder>> = match EmbedConfig::from_env() {
+        Some(cfg) => {
+            tracing::info!(
+                "Hybrid search enabled: embed_url={} model={} preset={:?}",
+                cfg.url,
+                cfg.model,
+                cfg.preset
+            );
+            Some(Arc::new(HttpEmbedder::new(cfg)) as Arc<dyn Embedder>)
+        }
+        None => {
+            tracing::info!(
+                "Hybrid search disabled (TANPOPO_EMBED_URL is not set); running in BM25-only mode"
+            );
+            None
+        }
+    };
 
     let hybrid_mgr = Arc::new(HybridManager::new(bm25_mgr, embedder)?);
-    hybrid_mgr.verify_embedder_consistency().await?;
+    if let Err(e) = hybrid_mgr.verify_embedder_consistency().await {
+        tracing::error!("Startup embedding verification failed: {e}");
+        return Err(e.into());
+    }
 
     if mcp_stdio {
+        tracing::info!("Starting Tanpopo in MCP stdio mode");
         return Ok(
             tokio::task::spawn_blocking(move || tanpopo::mcp::run_stdio_loop(hybrid_mgr)).await??,
         );

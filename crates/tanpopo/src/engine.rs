@@ -148,6 +148,11 @@ impl HybridManager {
         let Some(ref embedder) = self.embedder else {
             return Ok(());
         };
+        let default_model = embedder.model_name();
+        tracing::info!(
+            "Verifying embedding server (default_model={})...",
+            default_model
+        );
         let available_models = embedder
             .fetch_available_models()
             .await
@@ -157,7 +162,6 @@ impl HybridManager {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(available_models.clone());
 
-        let default_model = embedder.model_name();
         if !default_model.is_empty() && !available_models.iter().any(|m| m == default_model) {
             return Err(AppError::Internal(format!(
                 "configured default model '{default_model}' not found in /v1/models (available: {available_models:?})"
@@ -281,6 +285,7 @@ impl HybridManager {
         let managed = self.bm25.create_index(name, req)?;
         if self.has_embedder() {
             let _ = self.get_or_open_vector_store(name)?;
+            tracing::debug!(index = %name, "Vector store initialized for index");
         }
         Ok(managed)
     }
@@ -479,8 +484,19 @@ impl HybridManager {
             }
         }
 
+        let took_ms = start.elapsed().as_millis() as u64;
+        if has_errors {
+            tracing::warn!(
+                items = items.len(),
+                took_ms,
+                "Bulk request completed with errors"
+            );
+        } else {
+            tracing::info!(items = items.len(), took_ms, "Bulk request completed");
+        }
+
         Ok(json!({
-            "took": start.elapsed().as_millis() as u64,
+            "took": took_ms,
             "errors": has_errors,
             "items": items,
         }))
@@ -559,6 +575,14 @@ impl HybridManager {
             || !has_any_vectors
             || search_text.is_none()
         {
+            tracing::debug!(
+                ?strategy,
+                size,
+                has_custom_sort,
+                has_any_vectors,
+                has_query_text = search_text.is_some(),
+                "Hybrid search falling back to pure BM25"
+            );
             return execute_search_arc(&indices, bm25_req, q_param);
         }
 

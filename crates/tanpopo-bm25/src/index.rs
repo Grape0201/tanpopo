@@ -749,6 +749,11 @@ impl IndexManager {
 
             map.insert(name, Arc::new(managed));
         }
+        tracing::info!(
+            count = map.len(),
+            data_dir = %self.data_dir.display(),
+            "Loaded existing indices"
+        );
         Ok(())
     }
 
@@ -925,6 +930,7 @@ impl IndexManager {
             Self::write_dict_fingerprint(&dir_path, fp)?;
         }
         map.insert(name.to_string(), managed.clone());
+        tracing::info!(index = %name, "Index created");
         Ok(managed)
     }
 
@@ -944,6 +950,7 @@ impl IndexManager {
             return Ok(existing);
         }
         let inferred = infer_mappings_from_doc(doc);
+        tracing::debug!(index = %name, "Auto-creating index from document");
         match self.create_index(name, inferred) {
             Ok(idx) => Ok(idx),
             Err(AppError::IndexAlreadyExists(_)) => self.get_index(name),
@@ -961,6 +968,7 @@ impl IndexManager {
         if dir_path.exists() {
             std::fs::remove_dir_all(&dir_path).map_err(|e| AppError::Internal(e.to_string()))?;
         }
+        tracing::info!(index = %name, "Index deleted");
         Ok(())
     }
 

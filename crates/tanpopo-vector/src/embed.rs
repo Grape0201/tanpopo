@@ -111,11 +111,21 @@ impl EmbedConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())?;
-        let model = env::var("TANPOPO_EMBED_MODEL")
+        let model = match env::var("TANPOPO_EMBED_MODEL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "cl-nagoya/ruri-v3-310m".to_string());
+        {
+            Some(m) => m,
+            None => {
+                let default_model = "cl-nagoya/ruri-v3-310m".to_string();
+                tracing::info!(
+                    "TANPOPO_EMBED_MODEL is not set; using default embedding model: {}",
+                    default_model
+                );
+                default_model
+            }
+        };
         let api_key = env::var("TANPOPO_EMBED_API_KEY")
             .ok()
             .map(|s| s.trim().to_string())
@@ -254,13 +264,21 @@ impl HttpEmbedder {
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| VectorError::Embed(e.to_string()))?;
 
+        tracing::debug!(
+            model = %effective_model,
+            batch_size = inputs.len(),
+            "Sending embedding batch request"
+        );
         let resp_bytes = http_request(
             "POST",
             &self.cfg.url,
             self.cfg.api_key.as_deref(),
             Some(&body_bytes),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(model = %effective_model, url = %self.cfg.url, "Embedding HTTP request failed: {e}");
+        })?;
 
         #[derive(Deserialize)]
         struct EmbedItem {

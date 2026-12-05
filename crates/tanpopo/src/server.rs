@@ -33,6 +33,16 @@ impl IntoResponse for ApiError {
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "illegal_argument_exception"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error"),
         };
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            tracing::error!(status = 500, error = %self.0, "Internal server error");
+        } else {
+            tracing::debug!(
+                status = status.as_u16(),
+                error_type,
+                reason = %self.0,
+                "Client error response"
+            );
+        }
         let body = json!({
             "error": {
                 "type": error_type,
@@ -116,6 +126,7 @@ pub fn build_router_with_ui(state: SharedState, ui_enabled: bool) -> Router {
             "/{index}/_msearch",
             get(msearch_index_handler).post(msearch_index_handler),
         )
+        .layer(axum::middleware::from_fn(log_http_request))
         .layer(axum::middleware::map_response(add_elastic_header))
         .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
@@ -565,4 +576,22 @@ async fn execute_msearch(
         "took": start.elapsed().as_millis() as u64,
         "responses": responses,
     })))
+}
+
+async fn log_http_request(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let start = Instant::now();
+    let resp = next.run(req).await;
+    tracing::debug!(
+        method = %method,
+        path = %path,
+        status = resp.status().as_u16(),
+        took_ms = start.elapsed().as_millis() as u64,
+        "HTTP request"
+    );
+    resp
 }
