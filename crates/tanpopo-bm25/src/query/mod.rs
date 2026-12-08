@@ -24,8 +24,8 @@ use crate::index::{AppError, FIELD_ALL, ManagedIndex, parse_datetime};
 
 pub use self::dsl::{build_query_from_dsl, evaluate_filter_doc_ids, extract_search_text};
 pub use self::highlight::{
-    HighlightConfig, build_doc_highlights, collect_merged_match_spans, filter_and_truncate_source,
-    matches_field_pattern, resolve_field_analyzer,
+    HighlightConfig, build_batch_highlights, build_doc_highlights, collect_merged_match_spans,
+    filter_and_truncate_source, matches_field_pattern, resolve_field_analyzer,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -295,9 +295,29 @@ pub fn execute_search_indices(
         .map(|(_, tok)| tok.to_lowercase())
         .collect();
 
+    let mut page_highlights: Vec<Option<Map<String, Value>>> = vec![None; page_docs.len()];
+    if let Some(hl_cfg) = &highlight_cfg
+        && !query_terms_set.is_empty()
+    {
+        let mut batch_indices = Vec::with_capacity(page_docs.len());
+        let mut batch_items = Vec::with_capacity(page_docs.len());
+        for (idx, d) in page_docs.iter().enumerate() {
+            if let Some(managed) = index_map.get(&d.index_name) {
+                batch_indices.push(idx);
+                batch_items.push((*managed, &d.source));
+            }
+        }
+        let batch_results = build_batch_highlights(&batch_items, &query_terms_set, hl_cfg);
+        for (idx, hl_map) in batch_indices.into_iter().zip(batch_results) {
+            if !hl_map.is_empty() {
+                page_highlights[idx] = Some(hl_map);
+            }
+        }
+    }
+
     let dv_specs = parse_docvalue_specs(req.docvalue_fields.as_deref());
     let mut hits = Vec::with_capacity(page_docs.len());
-    for d in page_docs {
+    for (d, hl_opt) in page_docs.into_iter().zip(page_highlights) {
         let raw_source = d.source;
         let mut hit = json!({
             "_index": d.index_name,
@@ -329,14 +349,8 @@ pub fn execute_search_indices(
                 .collect();
             hit["sort"] = Value::Array(sort_vals);
         }
-        if let Some(hl_cfg) = &highlight_cfg
-            && !query_terms_set.is_empty()
-            && let Some(managed) = index_map.get(&d.index_name)
-        {
-            let hl_map = build_doc_highlights(managed, &raw_source, &query_terms_set, hl_cfg);
-            if !hl_map.is_empty() {
-                hit["highlight"] = Value::Object(hl_map);
-            }
+        if let Some(hl_map) = hl_opt {
+            hit["highlight"] = Value::Object(hl_map);
         }
         if let Some(filtered_source) = filter_and_truncate_source(
             &raw_source,

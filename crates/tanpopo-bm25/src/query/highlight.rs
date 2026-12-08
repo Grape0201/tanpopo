@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
 use tantivy::tokenizer::TextAnalyzer;
@@ -219,6 +220,82 @@ impl HighlightConfig {
     }
 }
 
+/// Minimum combined text bytes across a batch before spawning worker threads for highlighting.
+const PARALLEL_HIGHLIGHT_MIN_BYTES: usize = 8 * 1024;
+
+/// Builds highlights for a batch of `(managed_index, source)` pairs.
+/// Uses lock-free work-stealing via `std::thread::scope` when highlighting multiple documents
+/// with non-trivial text size, avoiding thread-spawn overhead for small hits.
+pub fn build_batch_highlights(
+    items: &[(&ManagedIndex, &Value)],
+    query_terms: &HashSet<String>,
+    cfg: &HighlightConfig,
+) -> Vec<Map<String, Value>> {
+    if items.is_empty() || query_terms.is_empty() {
+        return (0..items.len()).map(|_| Map::new()).collect();
+    }
+
+    let total_bytes: usize = items
+        .iter()
+        .filter_map(|(_, src)| src.as_object())
+        .flat_map(|obj| obj.iter())
+        .filter(|(field, _)| {
+            cfg.fields.is_empty()
+                || cfg
+                    .fields
+                    .iter()
+                    .any(|pat| matches_field_pattern(field, pat))
+        })
+        .filter_map(|(_, v)| v.as_str())
+        .map(|s| s.len())
+        .sum();
+
+    if items.len() <= 1 || total_bytes < PARALLEL_HIGHLIGHT_MIN_BYTES {
+        return items
+            .iter()
+            .map(|(managed, source)| build_doc_highlights(managed, source, query_terms, cfg))
+            .collect();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(items.len());
+    let next_idx = AtomicUsize::new(0);
+    let mut results: Vec<Map<String, Value>> = (0..items.len()).map(|_| Map::new()).collect();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let (managed, source) = items[i];
+                    let hl = build_doc_highlights(managed, source, query_terms, cfg);
+                    if !hl.is_empty() {
+                        local.push((i, hl));
+                    }
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                for (i, hl) in local {
+                    results[i] = hl;
+                }
+            }
+        }
+    });
+
+    results
+}
+
 pub fn build_doc_highlights(
     managed: &ManagedIndex,
     source: &Value,
@@ -355,16 +432,18 @@ fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
-/// Target byte size per Sudachi chunk during highlight extraction.
+/// Threshold below which text is analyzed in a single direct pass without two-phase overhead.
+const SMALL_TEXT_DIRECT_BYTES: usize = 4096;
+/// Target byte size per Sudachi chunk during morphological fallback scanning.
 const SUDACHI_CHUNK_BYTES: usize = 4096;
-/// Maximum prefix bytes scanned with full Sudachi morphological analysis per field.
-/// Beyond this threshold, remaining text is scanned with fast substring matching and
-/// Sudachi is invoked only on small local windows around candidate hits.
-const MAX_SUDACHI_SCAN_BYTES: usize = 64 * 1024;
-/// Block size for fast substring tail scanning beyond `MAX_SUDACHI_SCAN_BYTES`.
-const TAIL_BLOCK_BYTES: usize = 16 * 1024;
-/// Local window padding (in bytes) for Sudachi refinement on tail substring hits.
-const TAIL_WINDOW_PAD_BYTES: usize = 256;
+/// Maximum prefix bytes scanned with full Sudachi when substring-first found 0 matches.
+const MORPH_FALLBACK_NO_HIT_BYTES: usize = 32 * 1024;
+/// Maximum prefix bytes scanned with full Sudachi when substring-first found 1..(number_of_fragments) matches.
+const MORPH_FALLBACK_PARTIAL_BYTES: usize = 16 * 1024;
+/// Block size for fast substring-first scanning.
+const SUBSTRING_BLOCK_BYTES: usize = 16 * 1024;
+/// Local window padding (in bytes) for Sudachi refinement around substring hits.
+const LOCAL_WINDOW_PAD_BYTES: usize = 256;
 
 fn floor_char_boundary_idx(text: &str, mut idx: usize) -> usize {
     idx = idx.min(text.len());
@@ -582,28 +661,24 @@ fn extract_field_snippets(
     cfg: &HighlightConfig,
 ) -> Vec<String> {
     let mut analyzer_opt = resolve_field_analyzer(managed, field_name);
-    let mut builder = FragmentBuilder::new(text, cfg);
 
-    // Phase 1: Chunked Sudachi + substring scan up to MAX_SUDACHI_SCAN_BYTES with early exit.
-    let mut pos = 0;
-    let sudachi_limit = text.len().min(MAX_SUDACHI_SCAN_BYTES);
-    while pos < sudachi_limit {
-        let chunk_end = next_chunk_end(text, pos, SUDACHI_CHUNK_BYTES);
-        let chunk = &text[pos..chunk_end];
-        let chunk_spans = collect_merged_match_spans(analyzer_opt.as_mut(), chunk, query_terms);
-        for (s, e) in chunk_spans {
-            builder.push_span((pos + s, pos + e));
+    // Small text fast path: single direct pass with zero two-phase overhead.
+    if text.len() <= SMALL_TEXT_DIRECT_BYTES {
+        let mut builder = FragmentBuilder::new(text, cfg);
+        for sp in collect_merged_match_spans(analyzer_opt.as_mut(), text, query_terms) {
+            builder.push_span(sp);
         }
-        pos = chunk_end;
-        if builder.can_stop_at(pos) {
-            return builder.finish();
-        }
+        return builder.finish();
     }
 
-    // Phase 2: For very large texts beyond MAX_SUDACHI_SCAN_BYTES, scan remaining blocks with
-    // fast substring matching and run Sudachi only on small local windows around candidate hits.
+    // Phase 1 (Substring-first + local Sudachi refinement):
+    // Fast-scan the entire text in 16KB blocks for direct matches, invoking Sudachi only on
+    // small ±256B windows around candidate hits. If enough fragments are found, return immediately
+    // without ever running full-text morphological analysis.
+    let mut sub_builder = FragmentBuilder::new(text, cfg);
+    let mut pos = 0;
     while pos < text.len() {
-        let blk_end = next_chunk_end(text, pos, TAIL_BLOCK_BYTES);
+        let blk_end = next_chunk_end(text, pos, SUBSTRING_BLOCK_BYTES);
         let block = &text[pos..blk_end];
         let mut raw_spans = Vec::new();
         collect_substring_spans(block, query_terms, &mut raw_spans);
@@ -617,11 +692,11 @@ fn extract_field_snippets(
                     continue;
                 }
                 let win_start =
-                    floor_char_boundary_idx(text, g_start.saturating_sub(TAIL_WINDOW_PAD_BYTES))
+                    floor_char_boundary_idx(text, g_start.saturating_sub(LOCAL_WINDOW_PAD_BYTES))
                         .max(refined_end);
                 let win_end = ceil_char_boundary_idx(
                     text,
-                    (g_end + TAIL_WINDOW_PAD_BYTES).min(text.len()),
+                    (g_end + LOCAL_WINDOW_PAD_BYTES).min(text.len()),
                 );
                 let local_spans = collect_merged_match_spans(
                     analyzer_opt.as_mut(),
@@ -629,19 +704,51 @@ fn extract_field_snippets(
                     query_terms,
                 );
                 for (ls, le) in local_spans {
-                    builder.push_span((win_start + ls, win_start + le));
+                    sub_builder.push_span((win_start + ls, win_start + le));
                 }
                 refined_end = win_end;
-                if builder.can_stop_at(refined_end) {
-                    return builder.finish();
+                if sub_builder.can_stop_at(refined_end) {
+                    return sub_builder.finish();
                 }
             }
         }
         pos = blk_end;
-        if builder.can_stop_at(pos) {
-            return builder.finish();
+        if sub_builder.can_stop_at(pos) {
+            return sub_builder.finish();
         }
     }
 
-    builder.finish()
+    let sub_fragments = sub_builder.finish();
+    if sub_fragments.len() >= cfg.number_of_fragments {
+        return sub_fragments;
+    }
+
+    // Phase 2 (Bounded morphological fallback):
+    // Substring-first found fewer than `number_of_fragments` hits (e.g. spelling/conjugation
+    // variants like 醤油 <-> しょうゆ). Run chunked Sudachi on a bounded prefix with early exit.
+    let fallback_limit = if sub_fragments.is_empty() {
+        text.len().min(MORPH_FALLBACK_NO_HIT_BYTES)
+    } else {
+        text.len().min(MORPH_FALLBACK_PARTIAL_BYTES)
+    };
+    let mut morph_builder = FragmentBuilder::new(text, cfg);
+    let mut m_pos = 0;
+    while m_pos < fallback_limit {
+        let chunk_end = next_chunk_end(text, m_pos, SUDACHI_CHUNK_BYTES);
+        let chunk = &text[m_pos..chunk_end];
+        let chunk_spans = collect_merged_match_spans(analyzer_opt.as_mut(), chunk, query_terms);
+        for (s, e) in chunk_spans {
+            morph_builder.push_span((m_pos + s, m_pos + e));
+        }
+        m_pos = chunk_end;
+        if morph_builder.can_stop_at(m_pos) {
+            break;
+        }
+    }
+    let morph_fragments = morph_builder.finish();
+    if morph_fragments.len() > sub_fragments.len() {
+        morph_fragments
+    } else {
+        sub_fragments
+    }
 }

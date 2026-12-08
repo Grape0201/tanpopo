@@ -126,11 +126,22 @@ impl SudachiTokenizerConfig {
     }
 }
 
-#[derive(Clone)]
 pub struct SudachiTokenizer {
     dict: Arc<JapaneseDictionary>,
     config: Arc<SudachiTokenizerConfig>,
     tokens: Vec<Token>,
+    stateful: Option<StatefulTokenizer<Arc<JapaneseDictionary>>>,
+}
+
+impl Clone for SudachiTokenizer {
+    fn clone(&self) -> Self {
+        Self {
+            dict: self.dict.clone(),
+            config: self.config.clone(),
+            tokens: Vec::new(),
+            stateful: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +201,7 @@ impl SudachiTokenizer {
             dict,
             config: Arc::new(config),
             tokens: Vec::new(),
+            stateful: None,
         }
     }
 
@@ -271,15 +283,19 @@ impl Tokenizer for SudachiTokenizer {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         self.tokens.clear();
 
-        let mut stateful = StatefulTokenizer::new(&self.dict, self.config.mode.into());
-        let mut morphemes = MorphemeList::empty(&self.dict);
+        let dict = &self.dict;
+        let mode = self.config.mode.into();
+        let stateful = self
+            .stateful
+            .get_or_insert_with(|| StatefulTokenizer::new(dict.clone(), mode));
+        let mut morphemes = MorphemeList::empty(dict.clone());
         let mut pos_byte = 0;
 
         while pos_byte < text.len() {
             let chunk_end = next_sudachi_chunk_end(text, pos_byte);
             let chunk = &text[pos_byte..chunk_end];
             stateful.reset().push_str(chunk);
-            if stateful.do_tokenize().is_ok() && morphemes.collect_results(&mut stateful).is_ok() {
+            if stateful.do_tokenize().is_ok() && morphemes.collect_results(stateful).is_ok() {
                 for m in morphemes.iter() {
                     let surface = m.surface();
                     let Some(token_text) = Self::filter_token_text(

@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tanpopo_bm25::index::{AppError, CreateIndexRequest, IndexManager, ManagedIndex};
 use tanpopo_bm25::query::{
-    HighlightConfig, SearchRequest, build_doc_highlights, collect_query_terms_for_indices,
+    HighlightConfig, SearchRequest, build_batch_highlights, collect_query_terms_for_indices,
     evaluate_filter_doc_ids, execute_search_arc, extract_search_text, filter_and_truncate_source,
 };
 use tanpopo_vector::{Embedder, MmapVectorStore, VectorError, doc_representative_text};
@@ -697,24 +697,23 @@ impl HybridManager {
         let max_score = fused_all.first().map(|f| f.fused_score);
         let index_map: BTreeMap<&str, &Arc<ManagedIndex>> =
             indices.iter().map(|i| (i.name.as_str(), i)).collect();
-        let mut final_hits = Vec::new();
+        let need_highlight = highlight_cfg.is_some() && !query_terms_set.is_empty();
+        let mut final_hits: Vec<Value> = Vec::new();
+        // Optional owned raw sources for hits whose `_source` was truncated/filtered or loaded from vector path.
+        let mut hl_targets: Vec<(usize, &ManagedIndex, Option<Value>)> = Vec::new();
+
         for f in fused_all.into_iter().skip(from).take(size) {
-            let mut hit_obj = if let Some(mut existing_hit) = f.bm25_hit {
-                if let Some(hl_cfg) = &highlight_cfg
-                    && !query_terms_set.is_empty()
+            let mut hit_obj = if let Some(existing_hit) = f.bm25_hit {
+                if need_highlight
                     && let Some(managed) = index_map.get(f.index_name.as_str())
                 {
-                    let hl_map = if source_unmodified
-                        && let Some(src) = existing_hit.get("_source")
-                    {
-                        build_doc_highlights(managed, src, &query_terms_set, hl_cfg)
-                    } else if let Some(raw_source) = managed.get_document(&f.doc_id)? {
-                        build_doc_highlights(managed, &raw_source, &query_terms_set, hl_cfg)
+                    let owned_raw = if source_unmodified && existing_hit.get("_source").is_some() {
+                        None
                     } else {
-                        serde_json::Map::new()
+                        managed.get_document(&f.doc_id)?
                     };
-                    if !hl_map.is_empty() {
-                        existing_hit["highlight"] = Value::Object(hl_map);
+                    if owned_raw.is_some() || existing_hit.get("_source").is_some() {
+                        hl_targets.push((final_hits.len(), managed.as_ref(), owned_raw));
                     }
                 }
                 existing_hit
@@ -730,15 +729,6 @@ impl HybridManager {
                     "_index": f.index_name,
                     "_id": f.doc_id,
                 });
-                if let Some(hl_cfg) = &highlight_cfg
-                    && !query_terms_set.is_empty()
-                {
-                    let hl_map =
-                        build_doc_highlights(managed, &raw_source, &query_terms_set, hl_cfg);
-                    if !hl_map.is_empty() {
-                        h["highlight"] = Value::Object(hl_map);
-                    }
-                }
                 if let Some(filtered_source) = filter_and_truncate_source(
                     &raw_source,
                     bm25_req.source.as_ref(),
@@ -746,6 +736,9 @@ impl HybridManager {
                     bm25_req.max_field_chars,
                 ) {
                     h["_source"] = filtered_source;
+                }
+                if need_highlight {
+                    hl_targets.push((final_hits.len(), managed.as_ref(), Some(raw_source)));
                 }
                 h
             };
@@ -758,6 +751,26 @@ impl HybridManager {
                 "vector_score": f.vector_score,
             });
             final_hits.push(hit_obj);
+        }
+
+        if let Some(hl_cfg) = &highlight_cfg
+            && !hl_targets.is_empty()
+        {
+            let batch_items: Vec<(&ManagedIndex, &Value)> = hl_targets
+                .iter()
+                .filter_map(|(hit_idx, managed, owned_raw)| {
+                    let src = owned_raw
+                        .as_ref()
+                        .or_else(|| final_hits[*hit_idx].get("_source"))?;
+                    Some((*managed, src))
+                })
+                .collect();
+            let batch_results = build_batch_highlights(&batch_items, &query_terms_set, hl_cfg);
+            for ((hit_idx, _, _), hl_map) in hl_targets.iter().zip(batch_results) {
+                if !hl_map.is_empty() {
+                    final_hits[*hit_idx]["highlight"] = Value::Object(hl_map);
+                }
+            }
         }
 
         let bm25_total = bm25_resp["hits"]["total"]["value"].as_u64().unwrap_or(0) as usize;
