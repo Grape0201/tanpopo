@@ -221,3 +221,123 @@ fn test_fast_field_filter_ids_and_multi_index_pagination() {
     assert_eq!(page2["hits"]["hits"][0]["_id"], full_ids[1]);
     assert!((page2["hits"]["max_score"].as_f64().unwrap() - top_score).abs() < 1e-6);
 }
+
+#[test]
+fn test_highlight_large_document_chunking_early_exit_and_tail_scan() {
+    let tmp = TempDir::new().unwrap();
+    let dict = build_fallback_dictionary().unwrap();
+    let mgr = Arc::new(IndexManager::new(tmp.path().to_path_buf(), dict, 15_000_000).unwrap());
+
+    let schema_req: CreateIndexRequest = serde_json::from_value(json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text", "analyzer": "sudachi" },
+                "content": { "type": "text", "analyzer": "sudachi" }
+            }
+        }
+    }))
+    .unwrap();
+
+    let idx = mgr.create_index("large_hl", schema_req).unwrap();
+
+    // Build a ~120KB filler block (each line is ~60 bytes * 2000 lines)
+    let filler_line = "観察と記録の方法について一般的な説明を記述します。\n";
+
+    // Doc 1: Early morphological matches in the first 30 lines, followed by >100KB of filler
+    let mut doc1_content = String::new();
+    for i in 1..=2000 {
+        match i {
+            5 => doc1_content.push_str("しょうゆの香りを記録する。\n"),
+            15 => doc1_content.push_str("醤油を少量加える方法。\n"),
+            25 => doc1_content.push_str("もう一度しょうゆを確認する。\n"),
+            _ => doc1_content.push_str(filler_line),
+        }
+    }
+    assert!(doc1_content.len() > 100_000);
+
+    // Doc 2: Only match appears past 64KB (in Phase 2 tail scan) around line 1500
+    let mut doc2_content = String::new();
+    for i in 1..=2000 {
+        if i == 1500 {
+            doc2_content.push_str("ここで関西国際空港の案内としょうゆが登場する。\n");
+        } else {
+            doc2_content.push_str(filler_line);
+        }
+    }
+    assert!(doc2_content.len() > 100_000);
+
+    // Doc 3: Match only in title, 120KB content has zero matches
+    let doc3_content = filler_line.repeat(2000);
+
+    idx.index_document(
+        Some("early".into()),
+        json!({"title": "早期マッチ", "content": doc1_content}),
+        false,
+    )
+    .unwrap();
+    idx.index_document(
+        Some("tail".into()),
+        json!({"title": "末尾マッチ", "content": doc2_content}),
+        false,
+    )
+    .unwrap();
+    idx.index_document(
+        Some("title_only".into()),
+        json!({"title": "関西国際空港の記録", "content": doc3_content}),
+        true,
+    )
+    .unwrap();
+
+    // 1) Verify early exit + morphological matching + exact line numbers on doc1
+    let res1 = execute_search_arc(
+        std::slice::from_ref(&idx),
+        SearchRequest {
+            highlight: Some(json!(true)),
+            max_field_chars: Some(100),
+            ..Default::default()
+        },
+        Some("醤油"),
+    )
+    .unwrap();
+    let hits1 = res1["hits"]["hits"].as_array().unwrap();
+    let early_hit = hits1
+        .iter()
+        .find(|h| h["_id"] == "early")
+        .expect("early doc should match");
+    let hl1 = early_hit["highlight"]["content"].as_array().unwrap();
+    assert_eq!(hl1.len(), 3);
+    assert!(hl1[0].as_str().unwrap().starts_with("[L5] "));
+    assert!(hl1[0].as_str().unwrap().contains("<em>しょうゆ</em>"));
+    assert!(hl1[1].as_str().unwrap().starts_with("[L15] "));
+    assert!(hl1[1].as_str().unwrap().contains("<em>醤油</em>"));
+    assert!(hl1[2].as_str().unwrap().starts_with("[L25] "));
+    assert!(hl1[2].as_str().unwrap().contains("<em>しょうゆ</em>"));
+
+    // 2) Verify Phase 2 tail scan (>64KB) finds match at exact line 1500 AND title_only has no content highlight
+    let res2 = execute_search_arc(
+        std::slice::from_ref(&idx),
+        SearchRequest {
+            highlight: Some(json!(true)),
+            max_field_chars: Some(100),
+            ..Default::default()
+        },
+        Some("関西国際空港"),
+    )
+    .unwrap();
+    let hits2 = res2["hits"]["hits"].as_array().unwrap();
+    let tail_hit = hits2
+        .iter()
+        .find(|h| h["_id"] == "tail")
+        .expect("tail doc should match");
+    let hl_tail = tail_hit["highlight"]["content"].as_array().unwrap();
+    assert_eq!(hl_tail.len(), 1);
+    assert!(hl_tail[0].as_str().unwrap().starts_with("[L1500] "));
+    assert!(hl_tail[0].as_str().unwrap().contains("<em>関西国際空港</em>"));
+
+    let title_hit = hits2
+        .iter()
+        .find(|h| h["_id"] == "title_only")
+        .expect("title_only doc should match");
+    assert!(title_hit["highlight"].get("title").is_some());
+    assert!(title_hit["highlight"].get("content").is_none());
+}

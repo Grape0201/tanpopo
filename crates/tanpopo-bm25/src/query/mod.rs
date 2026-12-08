@@ -16,7 +16,6 @@ use tantivy::schema::{Field, TantivyDocument, Term, Value as TValue};
 
 use self::aggs::compute_aggregations;
 use self::dsl::build_index_query;
-use self::highlight::{HighlightConfig, build_doc_highlights};
 use self::sort::{
     MatchedDoc, compare_docs_by_sort, extract_sort_json_value, get_nested_value,
     parse_docvalue_specs, parse_sort_specs,
@@ -25,8 +24,8 @@ use crate::index::{AppError, FIELD_ALL, ManagedIndex, parse_datetime};
 
 pub use self::dsl::{build_query_from_dsl, evaluate_filter_doc_ids, extract_search_text};
 pub use self::highlight::{
-    collect_merged_match_spans, filter_and_truncate_source, matches_field_pattern,
-    resolve_field_analyzer,
+    HighlightConfig, build_doc_highlights, collect_merged_match_spans, filter_and_truncate_source,
+    matches_field_pattern, resolve_field_analyzer,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -72,6 +71,29 @@ pub fn execute_search_arc(
 ) -> Result<Value, AppError> {
     let refs: Vec<&ManagedIndex> = indices.iter().map(|a| a.as_ref()).collect();
     execute_search_indices(&refs, req, q_param)
+}
+
+/// Extracts lowercased query terms across `indices` without executing search or highlighting.
+/// Used by hybrid search to defer highlighting until after fusion and pagination.
+pub fn collect_query_terms_for_indices(
+    indices: &[Arc<ManagedIndex>],
+    query_val: Option<&Value>,
+    q_param: Option<&str>,
+    minimum_should_match: Option<&Value>,
+) -> Result<HashSet<String>, AppError> {
+    let mut terms = HashSet::new();
+    for managed in indices {
+        let query = build_index_query(managed, query_val, q_param, minimum_should_match)?;
+        query.query_terms(&mut |term, _| {
+            if let Some(s) = term.value().as_str() {
+                let lower = s.to_lowercase();
+                if !lower.is_empty() {
+                    terms.insert(lower);
+                }
+            }
+        });
+    }
+    Ok(terms)
 }
 
 pub fn execute_search_indices(

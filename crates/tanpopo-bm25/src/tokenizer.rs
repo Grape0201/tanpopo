@@ -115,10 +115,14 @@ impl SudachiTokenizerConfig {
         if self.stop_tags.is_empty() {
             return false;
         }
-        let joined = pos.join(",");
-        self.stop_tags
-            .iter()
-            .any(|tag| pos.first().is_some_and(|first| first == tag) || joined.starts_with(tag))
+        let first = pos.first().map(|s| s.as_str()).unwrap_or("");
+        self.stop_tags.iter().any(|tag| {
+            if !tag.contains(',') {
+                first.starts_with(tag.as_str())
+            } else {
+                pos.join(",").starts_with(tag.as_str())
+            }
+        })
     }
 }
 
@@ -142,6 +146,44 @@ pub struct AnalyzeToken {
     pub dictionary_form: String,
 }
 
+/// Safe chunk size well below Sudachi's internal `MAX_LENGTH` (49,149 bytes).
+const MAX_SUDACHI_CHUNK_BYTES: usize = 32 * 1024;
+
+fn next_sudachi_chunk_end(text: &str, start: usize) -> usize {
+    if text.len() - start <= MAX_SUDACHI_CHUNK_BYTES {
+        return text.len();
+    }
+    let mut limit = (start + MAX_SUDACHI_CHUNK_BYTES).min(text.len());
+    while limit > start && !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let mut min_split = (start + MAX_SUDACHI_CHUNK_BYTES / 2).min(limit);
+    while min_split < limit && !text.is_char_boundary(min_split) {
+        min_split += 1;
+    }
+    if min_split < limit {
+        let slice = &text[min_split..limit];
+        if let Some(pos) = slice.rfind('\n') {
+            return min_split + pos + 1;
+        }
+        if let Some(pos) = slice.rfind('。') {
+            return min_split + pos + '。'.len_utf8();
+        }
+        if let Some(pos) = slice.rfind(|c: char| c.is_ascii_whitespace()) {
+            return min_split + pos + 1;
+        }
+    }
+    if limit > start {
+        limit
+    } else {
+        let mut next = (start + 1).min(text.len());
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        next
+    }
+}
+
 impl SudachiTokenizer {
     pub fn new(dict: Arc<JapaneseDictionary>, config: SudachiTokenizerConfig) -> Self {
         Self {
@@ -149,19 +191,6 @@ impl SudachiTokenizer {
             config: Arc::new(config),
             tokens: Vec::new(),
         }
-    }
-
-    fn run_sudachi<'a>(
-        dict: &'a JapaneseDictionary,
-        mode: SplitMode,
-        text: &str,
-    ) -> Option<MorphemeList<&'a JapaneseDictionary>> {
-        let mut stateful = StatefulTokenizer::new(dict, mode.into());
-        stateful.reset().push_str(text);
-        stateful.do_tokenize().ok()?;
-        let mut morphemes = MorphemeList::empty(dict);
-        morphemes.collect_results(&mut stateful).ok()?;
-        Some(morphemes)
     }
 
     fn filter_token_text(
@@ -192,31 +221,40 @@ impl SudachiTokenizer {
     }
 
     pub fn analyze(&self, text: &str) -> Vec<AnalyzeToken> {
-        let Some(morphemes) = Self::run_sudachi(&self.dict, self.config.mode, text) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(morphemes.len());
-        for m in morphemes.iter() {
-            let pos = m.part_of_speech();
-            let surface = m.surface();
-            let norm = m.normalized_form();
-            let dict_form = m.dictionary_form();
-            let Some(token_str) =
-                Self::filter_token_text(&self.config, pos, surface.as_ref(), norm, dict_form)
-            else {
-                continue;
-            };
-            let position = out.len();
-            out.push(AnalyzeToken {
-                token: token_str,
-                start_offset: m.begin(),
-                end_offset: m.end(),
-                pos: pos.first().cloned().unwrap_or_default(),
-                position,
-                reading: m.reading_form().to_string(),
-                normalized_form: norm.to_string(),
-                dictionary_form: dict_form.to_string(),
-            });
+        let mut out = Vec::new();
+        let mut stateful = StatefulTokenizer::new(&self.dict, self.config.mode.into());
+        let mut morphemes = MorphemeList::empty(&self.dict);
+        let mut pos_byte = 0;
+
+        while pos_byte < text.len() {
+            let chunk_end = next_sudachi_chunk_end(text, pos_byte);
+            let chunk = &text[pos_byte..chunk_end];
+            stateful.reset().push_str(chunk);
+            if stateful.do_tokenize().is_ok() && morphemes.collect_results(&mut stateful).is_ok() {
+                for m in morphemes.iter() {
+                    let pos = m.part_of_speech();
+                    let surface = m.surface();
+                    let norm = m.normalized_form();
+                    let dict_form = m.dictionary_form();
+                    let Some(token_str) =
+                        Self::filter_token_text(&self.config, pos, surface.as_ref(), norm, dict_form)
+                    else {
+                        continue;
+                    };
+                    let position = out.len();
+                    out.push(AnalyzeToken {
+                        token: token_str,
+                        start_offset: pos_byte + m.begin(),
+                        end_offset: pos_byte + m.end(),
+                        pos: pos.first().cloned().unwrap_or_default(),
+                        position,
+                        reading: m.reading_form().to_string(),
+                        normalized_form: norm.to_string(),
+                        dictionary_form: dict_form.to_string(),
+                    });
+                }
+            }
+            pos_byte = chunk_end;
         }
         out
     }
@@ -233,27 +271,37 @@ impl Tokenizer for SudachiTokenizer {
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         self.tokens.clear();
 
-        if let Some(morphemes) = Self::run_sudachi(&self.dict, self.config.mode, text) {
-            for m in morphemes.iter() {
-                let surface = m.surface();
-                let Some(token_text) = Self::filter_token_text(
-                    &self.config,
-                    m.part_of_speech(),
-                    surface.as_ref(),
-                    m.normalized_form(),
-                    m.dictionary_form(),
-                ) else {
-                    continue;
-                };
-                let position = self.tokens.len();
-                self.tokens.push(Token {
-                    offset_from: m.begin(),
-                    offset_to: m.end(),
-                    position,
-                    text: token_text,
-                    position_length: 1,
-                });
+        let mut stateful = StatefulTokenizer::new(&self.dict, self.config.mode.into());
+        let mut morphemes = MorphemeList::empty(&self.dict);
+        let mut pos_byte = 0;
+
+        while pos_byte < text.len() {
+            let chunk_end = next_sudachi_chunk_end(text, pos_byte);
+            let chunk = &text[pos_byte..chunk_end];
+            stateful.reset().push_str(chunk);
+            if stateful.do_tokenize().is_ok() && morphemes.collect_results(&mut stateful).is_ok() {
+                for m in morphemes.iter() {
+                    let surface = m.surface();
+                    let Some(token_text) = Self::filter_token_text(
+                        &self.config,
+                        m.part_of_speech(),
+                        surface.as_ref(),
+                        m.normalized_form(),
+                        m.dictionary_form(),
+                    ) else {
+                        continue;
+                    };
+                    let position = self.tokens.len();
+                    self.tokens.push(Token {
+                        offset_from: pos_byte + m.begin(),
+                        offset_to: pos_byte + m.end(),
+                        position,
+                        text: token_text,
+                        position_length: 1,
+                    });
+                }
             }
+            pos_byte = chunk_end;
         }
 
         SudachiTokenStream {

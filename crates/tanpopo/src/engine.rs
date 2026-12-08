@@ -5,8 +5,8 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tanpopo_bm25::index::{AppError, CreateIndexRequest, IndexManager, ManagedIndex};
 use tanpopo_bm25::query::{
-    SearchRequest, evaluate_filter_doc_ids, execute_search_arc, extract_search_text,
-    filter_and_truncate_source,
+    HighlightConfig, SearchRequest, build_doc_highlights, collect_query_terms_for_indices,
+    evaluate_filter_doc_ids, execute_search_arc, extract_search_text, filter_and_truncate_source,
 };
 use tanpopo_vector::{Embedder, MmapVectorStore, VectorError, doc_representative_text};
 
@@ -612,7 +612,13 @@ impl HybridManager {
 
         let mut candidate_bm25_req = bm25_req.clone();
         candidate_bm25_req.from = Some(0);
-        candidate_bm25_req.size = Some(window_size);
+        candidate_bm25_req.size = if strategy == FusionStrategy::Vector {
+            Some(0)
+        } else {
+            Some(window_size)
+        };
+        // Defer highlighting until after fusion & pagination so we only highlight the final `size` hits.
+        candidate_bm25_req.highlight = None;
         let mut bm25_resp = execute_search_arc(&indices, candidate_bm25_req, q_param)?;
 
         let bm25_candidates: Vec<RankedCandidate> = if strategy == FusionStrategy::Vector {
@@ -673,12 +679,44 @@ impl HybridManager {
             FusionStrategy::Bm25 => unreachable!(),
         };
 
+        let highlight_cfg = HighlightConfig::from_value(bm25_req.highlight.as_ref());
+        let query_terms_set = if highlight_cfg.is_some() {
+            collect_query_terms_for_indices(
+                &indices,
+                bm25_req.query.as_ref(),
+                q_param,
+                bm25_req.minimum_should_match.as_ref(),
+            )?
+        } else {
+            std::collections::HashSet::new()
+        };
+        let source_unmodified = bm25_req.source.is_none()
+            && bm25_req.exclude_fields.is_none()
+            && bm25_req.max_field_chars.unwrap_or(0) == 0;
+
         let max_score = fused_all.first().map(|f| f.fused_score);
         let index_map: BTreeMap<&str, &Arc<ManagedIndex>> =
             indices.iter().map(|i| (i.name.as_str(), i)).collect();
         let mut final_hits = Vec::new();
         for f in fused_all.into_iter().skip(from).take(size) {
-            let mut hit_obj = if let Some(existing_hit) = f.bm25_hit {
+            let mut hit_obj = if let Some(mut existing_hit) = f.bm25_hit {
+                if let Some(hl_cfg) = &highlight_cfg
+                    && !query_terms_set.is_empty()
+                    && let Some(managed) = index_map.get(f.index_name.as_str())
+                {
+                    let hl_map = if source_unmodified
+                        && let Some(src) = existing_hit.get("_source")
+                    {
+                        build_doc_highlights(managed, src, &query_terms_set, hl_cfg)
+                    } else if let Some(raw_source) = managed.get_document(&f.doc_id)? {
+                        build_doc_highlights(managed, &raw_source, &query_terms_set, hl_cfg)
+                    } else {
+                        serde_json::Map::new()
+                    };
+                    if !hl_map.is_empty() {
+                        existing_hit["highlight"] = Value::Object(hl_map);
+                    }
+                }
                 existing_hit
             } else {
                 // Document was found via vector similarity; load _source from Tantivy
@@ -692,6 +730,15 @@ impl HybridManager {
                     "_index": f.index_name,
                     "_id": f.doc_id,
                 });
+                if let Some(hl_cfg) = &highlight_cfg
+                    && !query_terms_set.is_empty()
+                {
+                    let hl_map =
+                        build_doc_highlights(managed, &raw_source, &query_terms_set, hl_cfg);
+                    if !hl_map.is_empty() {
+                        h["highlight"] = Value::Object(hl_map);
+                    }
+                }
                 if let Some(filtered_source) = filter_and_truncate_source(
                     &raw_source,
                     bm25_req.source.as_ref(),
